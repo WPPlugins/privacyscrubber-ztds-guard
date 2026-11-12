@@ -5,7 +5,7 @@ Tags: privacy, gdpr, hipaa, security, contact-form-7
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 2.4.8
+Stable tag: 2.5.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -123,6 +123,10 @@ Yes. This plugin provides the complete **ZTDS RFC v1.0 Reference Form Guard** (`
 3. PrivacyScrubber ZTDS Guard Admin Cockpit — configure Smart CRM & Email Safe Mode, optional 1-Tap Staff Card PIN, General/Medical profiles, and Dual-Key Admin Vault backup.
 
 == Changelog ==
+
+= 2.5.0 =
+* Synchronized Plane 6 ZTDS RFC v1.0 Form Guard engine and cross-plane cryptographic receipt schema with the PrivacyScrubber v2.5.0 unified ecosystem release.
+* Verified full compatibility with WordPress 6.7–7.1, Contact Form 7 (including Flamingo MySQL zero-PII scrubbing), WPForms, Gravity Forms, Elementor Forms, and Fluent Forms.
 
 = 2.4.8 =
 * Added **Smart CRM & Email Safe Mode** (default): preserves working Name, Email (`Reply-To`), and Phone for outbound CRM webhooks and email replies while masking high-risk secrets (Credit Cards, SSNs, National IDs, Bank IBANs, Medical IDs) in transit and scrubbing 100% of stored PII into tokens inside WordPress MySQL and Flamingo tables.

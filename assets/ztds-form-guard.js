@@ -6,7 +6,7 @@
  * Zero server data transmission. Zero external network dependencies.
  * Conforms to IETF Standards Track & U.S. / International Patents Pending.
  * 
- * @version 2.4.8
+ * @version 2.5.0
  * @license GPL-2.0+ / Commercial
  */
 
@@ -769,7 +769,7 @@
         scrubText: scrubTextLocal,
         sanitizeForm: sanitizeForm,
         encryptTokenMap: encryptTokenMap,
-        version: '2.4.8'
+        version: '2.5.0'
     };
 
 })(window, document);

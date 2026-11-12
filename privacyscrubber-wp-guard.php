@@ -3,7 +3,7 @@
  * Plugin Name: PrivacyScrubber ZTDS Guard
  * Plugin URI: https://privacyscrubber.com/integrations/wordpress/
  * Description: Zero-Trust Data Sanitization (ZTDS™) client-side PII sanitizer for WordPress forms (Contact Form 7, WPForms, Gravity Forms, Elementor, Fluent Forms). Tokenizes sensitive personal, medical, and financial data in browser RAM before transmission to network or AI.
- * Version: 2.4.8
+ * Version: 2.5.0
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: BrandMeWeb & PrivacyScrubber Team
@@ -15,7 +15,7 @@
 
 defined('ABSPATH') || exit;
 
-define('ZTDS_WP_VERSION', '2.4.8');
+define('ZTDS_WP_VERSION', '2.5.0');
 define('ZTDS_WP_PATH', plugin_dir_path(__FILE__));
 define('ZTDS_WP_URL', plugin_dir_url(__FILE__));
 

@@ -4,7 +4,7 @@
  * Runs exclusively in the authorized administrator's browser RAM.
  * Decrypts Dual-Envelope token maps using local keys.
  * 
- * @version 2.4.8
+ * @version 2.5.0
  * @license GPL-2.0+ / Commercial
  */
 
