@@ -3,7 +3,7 @@
  * Plugin Name: PrivacyScrubber ZTDS Guard
  * Plugin URI: https://privacyscrubber.com/integrations/wordpress/
  * Description: Zero-Trust Data Sanitization (ZTDS™) client-side PII sanitizer for WordPress forms (Contact Form 7, WPForms, Gravity Forms, Elementor, Fluent Forms). Tokenizes sensitive personal, medical, and financial data in browser RAM before transmission to network or AI.
- * Version: 2.5.0
+ * Version: 2.5.5
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: BrandMeWeb & PrivacyScrubber Team
@@ -15,7 +15,7 @@
 
 defined('ABSPATH') || exit;
 
-define('ZTDS_WP_VERSION', '2.5.0');
+define('ZTDS_WP_VERSION', '2.5.5');
 define('ZTDS_WP_PATH', plugin_dir_path(__FILE__));
 define('ZTDS_WP_URL', plugin_dir_url(__FILE__));
 
@@ -39,23 +39,282 @@ class ZTDS_WP_Guard {
         return self::$instance;
     }
 
-    public static function is_licensed_key($license_key) {
-        if (empty($license_key) || !is_string($license_key)) return false;
-        $key = strtoupper(trim($license_key));
-        if (strpos($key, 'PS-RSA-') === 0 || strpos($key, 'PS-ED25519-') === 0) return strlen($key) >= 48;
-        if (!preg_match('/^PS-(PRO|TEAMS|SDK|PILOT|OEM|ENT|ENTERPRISE)-[A-Z0-9-]{8,64}$/', $key)) return false;
-        $clean = preg_replace('/[^A-Z0-9]/', '', $key);
-        $chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-        $sum = 0;
-        $alt = false;
-        for ($i = strlen($clean) - 1; $i >= 0; $i--) {
-            $n = strpos($chars, $clean[$i]);
-            if ($n === false) return false;
-            if ($alt) { $n *= 2; if ($n >= 36) $n = ($n - 36) + 1; }
-            $sum += $n;
-            $alt = !$alt;
+    public static function extract_raw_license_key($input) {
+        if (!is_string($input)) {
+            return '';
         }
-        return ($sum % 36 === 0) || (bool) preg_match('/^PS-(PRO|TEAMS|SDK|OEM|ENTERPRISE)-[A-Z0-9]{8}-\d{4}$/', $key);
+        $str = trim($input, " \t\n\r\0\x0B\"'");
+        if ($str === '') {
+            return '';
+        }
+        if (preg_match('/(?:[?&#](?:restore|team_restore|key|ps_pro)=)([^&#\s]+)/i', $str, $m)) {
+            return trim(rawurldecode($m[1]));
+        }
+        return $str;
+    }
+
+    public static function sanitize_license_key_input($input) {
+        $extracted = self::extract_raw_license_key((string) $input);
+        return function_exists('sanitize_text_field') ? sanitize_text_field($extracted) : $extracted;
+    }
+
+    public static function is_licensed_key($license_key) {
+        if (empty($license_key) || !is_string($license_key)) {
+            return false;
+        }
+        $raw_key = self::extract_raw_license_key($license_key);
+        if ($raw_key === '') {
+            return false;
+        }
+        $key = strtoupper($raw_key);
+
+        $revoked = array(
+            '33ca3f758f52a555642aee82a4c60524edb11a288385e6aad69dfe862bf4e785',
+            '4320427aaa45eac645aff413113c4ea92713b1045a74f92992f000bf92cca27b',
+            '12cb51d8ec1724dfe400fd5e6ebc01d2be3f108534002730ac4f8d76740ac872',
+            '1d60277975973d904679cfb6fc206fa577761f7ff51107ff1d783b5046262d37',
+            '33f88c0a3742a844c9df5147efeb07915b5e495c9245a68c0b4c81abfdf001a0',
+            'b47998aa7730c296b7d96c713694b31f02d1926a86c71014f5c8a305a23eecc6',
+            '8607836eda711003b0834e114cca4310456c81fc2e0845c3069cd50d2de17c70',
+            'ef5d7ca8a7da606fb145b4b6849bec41c9b541137a38b07a42a4f4c310721f58',
+            'b5cafa90a33019ab23b6685691348ce9173d168f613febb100b115061f5fd950',
+            '167256cb0d0eb4e47ffd66e43c756fe985ccdd4231893b6627d8fe97f28aee6b',
+            'adc54c86555a7aebee398fcd751e04ab431be6ba046d1f53e64c13fadfb21c61',
+            'f51bddc3b3a4686c3d3bf6b51b35078743370a4063bf92818c46a0cb6d5e9f9e',
+            '07df95ed298f165adf1cff12ab6b1858de61cd0862e92b2180674389b20cc707'
+        );
+        if (in_array(hash('sha256', $raw_key), $revoked, true) || in_array(hash('sha256', $key), $revoked, true)) {
+            return false;
+        }
+
+        $b64url_decode = function($input) {
+            $s = strtr((string) $input, '-_', '+/');
+            $pad = strlen($s) % 4;
+            if ($pad > 0) {
+                $s .= str_repeat('=', 4 - $pad);
+            }
+            return base64_decode($s, true);
+        };
+
+        $canon = function($val) use (&$canon) {
+            if (is_array($val)) {
+                $out = array();
+                foreach ($val as $item) {
+                    $out[] = $canon($item);
+                }
+                return $out;
+            }
+            if (is_object($val)) {
+                $vars = get_object_vars($val);
+                ksort($vars, SORT_STRING);
+                $sorted = new \stdClass();
+                foreach ($vars as $k => $v) {
+                    $sorted->$k = $canon($v);
+                }
+                return $sorted;
+            }
+            return $val;
+        };
+
+        // 1. ZTDS-LIC-v1 Ed25519 Signed Tokens (Commercial key only; EVAL keys rejected)
+        if (strpos($raw_key, 'ZTDS-LIC-v1.') === 0) {
+            $token_parts = explode('.', $raw_key);
+            if (count($token_parts) !== 3 || $token_parts[0] !== 'ZTDS-LIC-v1') {
+                return false;
+            }
+            $payload_bytes = $b64url_decode($token_parts[1]);
+            $sig_bytes = $b64url_decode($token_parts[2]);
+            if ($payload_bytes === false || $sig_bytes === false || strlen($sig_bytes) !== 64) {
+                return false;
+            }
+            $payload_obj = json_decode($payload_bytes, false);
+            if (!is_object($payload_obj)) {
+                return false;
+            }
+            if (!function_exists('sodium_crypto_sign_verify_detached')) {
+                return false;
+            }
+            $canon_json = json_encode($canon($payload_obj), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if (!is_string($canon_json)) {
+                return false;
+            }
+            $comm_pub_raw = base64_decode('g3N98ZgL4Uqbu0PmqvG8KN8vUicYkgKfUNVgwlLObr4=');
+            if (!$comm_pub_raw || strlen($comm_pub_raw) !== 32) {
+                return false;
+            }
+            try {
+                if (!sodium_crypto_sign_verify_detached($sig_bytes, $canon_json, $comm_pub_raw)) {
+                    return false;
+                }
+            } catch (\Throwable $e) {
+                return false;
+            }
+            $raw_tier = isset($payload_obj->tier) ? strtolower(trim((string) $payload_obj->tier)) : 'developer_eval';
+            $features = (isset($payload_obj->features) && is_object($payload_obj->features)) ? $payload_obj->features : new \stdClass();
+            if ($raw_tier === '' || $raw_tier === 'free' || $raw_tier === 'community' || strpos($raw_tier, 'eval') !== false || $raw_tier === 'trial') {
+                return false;
+            }
+            if (empty($features->specialized_profiles)) {
+                return false;
+            }
+            if (!empty($payload_obj->expires_at)) {
+                $exp_ts = strtotime((string) $payload_obj->expires_at);
+                if ($exp_ts === false) {
+                    return false;
+                }
+                $grace_days = (isset($payload_obj->grace_period_days) && is_numeric($payload_obj->grace_period_days) && $payload_obj->grace_period_days > 0)
+                    ? (float) $payload_obj->grace_period_days
+                    : 0.0;
+                if (time() > ($exp_ts + ($grace_days * 86400))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        $rsa_pem = "-----BEGIN PUBLIC KEY-----\n"
+            . "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqN700s8jMq9Rf09prTPB\n"
+            . "ekrFTXi+mnzSgMzwy+rMrJ4kyZQRDTxSFO1d9r5JQIhHfK5ToPiiS/Z/AS+Ga5bb\n"
+            . "BCy50SORDRn1HzrvFjNP+kogYyOeFk2lWw0Lt4/mX3M98zRE2D1HBDQJF8Y5Y/6l\n"
+            . "735iwlF6T1oO0mEbb1FM5tKvO44OkTih7krc3w56R07S1WuYIhGLR6IfDbNU/drL\n"
+            . "nbhUR4HqBRepIsn9mcSODw/FP5t3QlFLfDvZo/1SIUSBa9NowhPtPk0Hq3hndSvR\n"
+            . "pXkyvjeA7HLyXU8hhvausn85QRdEYTMXP9BehDjhli4VELSAY3ARGzemcUgggejg\n"
+            . "CwIDAQAB\n"
+            . "-----END PUBLIC KEY-----\n";
+
+        // 2. RSA-2048 Pilot & Signed Keys (PS-PILOT-... / PS-RSA-...)
+        if (strpos($key, 'PS-PILOT-') === 0 || strpos($key, 'PS-RSA-') === 0) {
+            if (!function_exists('openssl_public_decrypt')) {
+                return false;
+            }
+            $b64_payload = substr($raw_key, strpos($key, 'PS-PILOT-') === 0 ? 9 : 7);
+            $cipher_bytes = base64_decode($b64_payload, true);
+            if ($cipher_bytes === false || strlen($cipher_bytes) !== 256) {
+                return false;
+            }
+            $decrypted = '';
+            if (!openssl_public_decrypt($cipher_bytes, $decrypted, $rsa_pem, OPENSSL_NO_PADDING)) {
+                return false;
+            }
+            $plain = ltrim($decrypted, "\x00");
+            if (strpos($key, 'PS-PILOT-') === 0 && strpos($plain, 'ZTDS-PILOT-') === 0) {
+                $exp_ms = floatval(substr($plain, 11));
+                return $exp_ms > 0 && (time() * 1000.0) < $exp_ms;
+            }
+            if (strpos($key, 'PS-RSA-') === 0 && strpos($plain, 'ZTDS-LIC-') === 0) {
+                $pieces = explode('-', $plain);
+                if (count($pieces) < 5) {
+                    return false;
+                }
+                $tier = strtolower(trim($pieces[2]));
+                if ($tier === 'free' || $tier === 'community' || strpos($tier, 'eval') !== false || $tier === 'trial') {
+                    return false;
+                }
+                $exp_ms = floatval($pieces[4]);
+                return $exp_ms > 0 && (time() * 1000.0) < $exp_ms;
+            }
+            return false;
+        }
+
+        // 3. Standard RS256 JWTs (eyJ...)
+        if (strpos($raw_key, 'eyJ') === 0 && substr_count($raw_key, '.') === 2) {
+            if (!function_exists('openssl_verify')) {
+                return false;
+            }
+            $jwt_parts = explode('.', $raw_key);
+            $header_json = $b64url_decode($jwt_parts[0]);
+            $payload_json = $b64url_decode($jwt_parts[1]);
+            $sig_bytes = $b64url_decode($jwt_parts[2]);
+            if ($header_json === false || $payload_json === false || $sig_bytes === false) {
+                return false;
+            }
+            $header = json_decode($header_json, true);
+            $payload = json_decode($payload_json, true);
+            if (!is_array($header) || !is_array($payload) || ($header['alg'] ?? '') !== 'RS256') {
+                return false;
+            }
+            if (openssl_verify($jwt_parts[0] . '.' . $jwt_parts[1], $sig_bytes, $rsa_pem, OPENSSL_ALGO_SHA256) !== 1) {
+                return false;
+            }
+            $tier = strtolower(trim((string) ($payload['tier'] ?? 'pro')));
+            $features = isset($payload['features']) && is_array($payload['features']) ? $payload['features'] : array();
+            if ($tier === 'free' || $tier === 'community' || strpos($tier, 'eval') !== false || $tier === 'trial') {
+                return false;
+            }
+            if ((isset($features['specialized_profiles']) && $features['specialized_profiles'] === false)
+                || (isset($payload['specialized_profiles']) && $payload['specialized_profiles'] === false)) {
+                return false;
+            }
+            return isset($payload['exp']) && is_numeric($payload['exp']) && time() < (float) $payload['exp'];
+        }
+
+        // 4. V2 Cryptographic SHA-256 MAC + Sealed V1 Registry (PS-<TIER>-<CORE>-<TAG>)
+        $parts = explode('-', $key);
+        $v2_tiers = array('PRO', 'TEAMS', 'SDK', 'SDK_INTERNAL', 'SDK_OEM', 'OEM', 'ENTERPRISE', 'ENT', 'ENTERPRISE_AIRGAP');
+        if (count($parts) === 4 && $parts[0] === 'PS' && in_array($parts[1], $v2_tiers, true)) {
+            $tier = $parts[1];
+            $core = $parts[2];
+            $checksum = $parts[3];
+
+            if (strlen($core) === 8 && preg_match('/^[A-Z0-9]{8}$/', $core) && preg_match('/^\d{4}$/', $checksum)) {
+                $alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+                $seal_mask = array(9,50,61,223,192,228,247,135,160,187,72,123,122,11,30,47,177,166,155,138,144,193,205,77,47,108,120,21,86,62,186,227,128,128);
+                $mac_secret = '';
+                for ($i = 0; $i < count($seal_mask); $i++) {
+                    $mac_secret .= chr($seal_mask[$i] ^ (($i * 19 + 0x53) & 0xff));
+                }
+                $core6 = substr($core, 0, 6);
+                $mac_hex = hash('sha256', $mac_secret . ':' . $tier . ':' . $core6);
+                $c6 = $alphabet[hexdec(substr($mac_hex, 0, 4)) % 32];
+                $c7 = $alphabet[hexdec(substr($mac_hex, 4, 4)) % 32];
+                $expected_core = $core6 . $c6 . $c7;
+                if (hash_equals($expected_core, $core)) {
+                    $tag_hex = hash('sha256', $mac_secret . ':TAG:' . $tier . ':' . $expected_core);
+                    $expected_checksum = str_pad((string) intval(fmod(hexdec(substr($tag_hex, 0, 8)), 9999)), 4, '0', STR_PAD_LEFT);
+                    if (hash_equals($expected_checksum, $checksum)) {
+                        return true;
+                    }
+                }
+            }
+
+            $v1_salt = implode('_', array('ZTDS', 'SALT', '2026', '!@#'));
+            $v1_input = $core . $v1_salt . $tier;
+            $v1_sum = 0;
+            $v1_len = strlen($v1_input);
+            for ($i = 0; $i < $v1_len; $i++) {
+                $v1_sum += ord($v1_input[$i]) * ($i + 1);
+            }
+            $expected_v1 = str_pad((string) ($v1_sum % 9999), 4, '0', STR_PAD_LEFT);
+            if (hash_equals($expected_v1, $checksum)) {
+                $seal_digest = substr(hash('sha256', 'ZTDS_V1_SEAL:' . $key), 0, 16);
+                $legacy_digests = array(
+                    '033118eca25e1f0c','c3251508aef9d4ce','f078bd0a2e1a6ce7','40e104ad8620ec34','81b0b4e0fdc8ad57','9b390c563f5d6c1c','17829c87d7d2e575','fe79bb0625cb75ed',
+                    '58c0c27fe81b2251','f039a411120fe019','c07b1ea2c5246e44','6cbccb5e2591a2f7','149c3dbb47345ea8','8474e2986de5244f','7dba47e2cf58a004','32398d7ebba8db89',
+                    '3e65b19748916adf','c5a8de7ac2ae39f2','0d0a6ca3021d8317','87dc0bcfd7c50fa0','2f1ec5835a7f2a51','c19b0962f867be07','5d1c28e9c5758f0a','d95003a03d876c36',
+                    'a4060cb422996a6b','17ec17bac5fc6ddb','342e47b25b118f04','a05dfd96f8884bef','543b792e8465a08a','6b9ffdf2ebae06bc','299145ec9e3f3835','7ff08a029a19d2de',
+                    'e82831a5ed724446','1331c258c9292003','d906370417362548','d384983621377b3d','18676f4e63287b72','d6ecf9ee1b74bdf1','dfbba32b1f7eb031','0efd34f217d5d106',
+                    '1291d62c2d3f654f','dc82fa4ece79a0c4','fd69afce91ae2f2d','06199e3e14b0b7e1','fe9614b29990fd12','733c5ebc9e388c91','62224c92ea1ba800','3b17fbad9a9ca3e8',
+                    '5f4c7ca6e190d211','2fc910c30b5f5d3c','70219c3d2fa08ff9','62aaaf450951724b','f4feccb2c40d841e','58f537c6ef96db50','8a29ea6a33d6bcbb','a8568891bd64a5a5',
+                    '471a53362894f880','10b7f510b0aa4877','8557856b895812d0','8e1df567c0f3d526','dbe1352e2e06b973','cfe97f0f04d6b128','fe1168511e01c0bd','3649f30e0c7cd06c',
+                    'c54ee8e116736f7b','a9a76e64033ed774','2848e62fce3f0dee','62bf2e7d732015cd','7304a6b67f6e1839','5b02b51538334178','6ef654721133f8b4','be0ea571813ad178',
+                    '77f440674c15b1f3','825fd56cf05f6d87','5b310ca4c8f8ed1a','437bc07f526c08b1','b36e458b9ca9a930','8f3100e184cffbcf','92da29485fb0160c','ae0030a642ab5099',
+                    'e82d3f1d95042ae4','4f5696075e5653fc','e988d84aded3d410','abfd62e9f034b4e3','96a93ebe9a7ab6ff','8aac0699e0f135da','0dfd9092d740c1e8','0bb733665a60a20e',
+                    'ceba350823df294b','e0c8748ad398a1e3','b683fea197b6dd88','698445ff5eea98e9','77fb6be562d3d274','4e09492d25fb400e','d17cf4f0aa365482','6a0edc9880e22ec9',
+                    '741cd6ce8160573b','7b559fed4d23b83b','e18a79867eb41311','35bcc49e7fc4f80d','be9134977b7b5714','09f4f5d7aea73dfe','90ca95dddb3dcefd','0dba82f13b8e2248',
+                    '4f00f39f37575653','c4fcc01f14aabbf6','395b9988eb49b43c','a61858277fe0db0c','51f06c70edfd4eb3','ce2cef8376ce68da','9d6792c2f94e04c6','8b321755ac4aacf7',
+                    '308c995a0546a2c2','eb77da57964d88a5','f73cff5bea9751b4','27840d5127bdaaa3','74b1be944daf9bdc','03083c627fe1ad98','68708ff4675d1f14','e1fd6e57098afdbb',
+                    'c861abbbfd704450','7cf84731e9a8b192','cc921c383221487d','7195b2bb7421fbc7','871e215aea574ea9','6eeb02277770dcdc','5614e6a11af71aa4','1110ce064066a1dc',
+                    '8c943007e9b06483','a547c2209f2c0afb','37bbbfb6a58cd680','336e57d57f635a83','e058b2590b1eb3ca','0e662e769d8caeaa','20d243936731f627','0df87a59a2c95a18',
+                    '7281803e54a57e52','d424520ba16ad7e6','0963abc2363e5edf','6640005cd57baac6','8f666fa48df4c90d','13accf89e335bc1f','d9b508271e18e7a4','e7e6453e72368fa9',
+                    'a8b73a1b1656ab6f','cc24e9384cdde704','7631505e624f97ab','c5425d689b107b7d','78e9bfa542f00d58','14e6c2339528dc68','e36c208b044452be','c30c57e7d40fd7e0',
+                    '259b962e916a5136','7aab5607bcdee5e4','89c38816af32fe87','1e9bb539b27f42f7','58ff9fe2ac70dda2','e28e14e8b029a5f1','7c60e20d8f6fff9d','51f24bd12c0945bf',
+                    '72d8f1fb348e55f4','bcb2a22c9273c230','af63fbd2963cc4d5','dcc26d17dc198cf1','7a3228d54f08fbb6','5f7cf8a64a95345f','308146d185670bdf','6b8f5a03111f0241'
+                );
+                return in_array($seal_digest, $legacy_digests, true);
+            }
+        }
+
+        return false;
     }
 
     private function __construct() {
@@ -75,6 +334,7 @@ class ZTDS_WP_Guard {
         add_filter('wpcf7_mail_components', array($this, 'append_cf7_mail_vault'), 10, 3);
         add_filter('flamingo_add_inbound', array($this, 'scrub_flamingo_mysql_storage'), 10, 1);
         add_action('wpforms_process_complete', array($this, 'save_wpforms_vault_payload'), 10, 4);
+        add_filter('preprocess_comment', array($this, 'scrub_wp_comment_storage'), 10, 1);
         add_action('init', array($this, 'capture_encrypted_submission'), 1);
         add_action('template_redirect', array($this, 'render_staff_lead_card_endpoint'), 1);
     }
@@ -102,7 +362,8 @@ class ZTDS_WP_Guard {
             return array('id' => $cert_id, 'token' => $cert_token, 'domain' => $domain);
         }
 
-        if ($domain !== 'localhost' && strpos($domain, '.') !== false) {
+        // Strict ZTDS offline default: only contact ztds.ai when an administrator explicitly triggers $force_refresh
+        if ($force_refresh === true && !ZTDS_WP_ORG_EDITION && $domain !== 'localhost' && strpos($domain, '.') !== false) {
             $api_url = 'https://ztds.ai/api/scan-domain?domain=' . rawurlencode($domain) . '&mint=1';
             $res = wp_remote_get($api_url, array('timeout' => 4, 'sslverify' => true));
             if (!is_wp_error($res) && wp_remote_retrieve_response_code($res) === 200) {
@@ -154,17 +415,22 @@ class ZTDS_WP_Guard {
         $logo_svg = self::get_ztds_logo_svg(24);
         $logo_box = '<div aria-hidden="true" style="display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;background:#020617;border:1px solid #1e293b;box-shadow:0 2px 4px rgba(2,6,23,0.18);flex-shrink:0;">' . $logo_svg . '</div>';
 
+        $routing_mode = strtolower((string) get_option('ztds_routing_mode', 'smart_crm'));
+        $is_strict_mode = ($routing_mode === 'strict' || $routing_mode === 'strict_zero_egress');
+        $mode_copy = $is_strict_mode
+            ? 'Your name, email, phone &amp; sensitive details are masked in your browser before sending &mdash; zero data leaks.'
+            : 'Sensitive IDs, payment cards &amp; secrets in your message are masked in your browser before sending (contact fields kept for reply; scrubbed at rest).';
         $ps_credit = $badge_links
-            ? 'Your name, email &amp; phone are masked in your browser before sending &mdash; zero data leaks. Powered by <a href="' . esc_url($ps_url) . '" target="_blank" rel="noopener noreferrer" style="color:#0369a1;font-weight:600;text-decoration:underline;text-underline-offset:2px;">PrivacyScrubber</a>'
-            : 'Your name, email &amp; phone are masked in your browser before sending &mdash; zero data leaks. Powered by <strong>PrivacyScrubber</strong>';
+            ? $mode_copy . ' Powered by <a href="' . esc_url($ps_url) . '" target="_blank" rel="noopener noreferrer" style="color:#0369a1;font-weight:600;text-decoration:underline;text-underline-offset:2px;">PrivacyScrubber</a>'
+            : $mode_copy . ' Powered by <strong>PrivacyScrubber</strong>';
 
         $pills_html = '';
         if ($badge_links) {
             $cert_shield_svg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="width:13px !important;height:13px !important;display:block !important;flex-shrink:0;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" style="fill:rgba(16,185,129,0.15) !important;stroke:#059669 !important;stroke-width:2.3px !important;"/><path d="m9 12 2 2 4-4" style="fill:none !important;stroke:#059669 !important;stroke-width:2.5px !important;"/></svg>';
             $mini_ztds_svg = '<svg width="13" height="13" viewBox="1.2 2.2 29.6 27.6" fill="none" aria-hidden="true" style="width:13px !important;height:13px !important;display:block !important;flex-shrink:0;"><rect x="1.2" y="2.2" width="29.6" height="27.6" rx="6.5" fill="#020617" style="fill:#020617 !important;stroke:none !important;"/><path d="M16 5.5L23.5 16L16 26.5L8.5 16Z" fill="#10b981" style="fill:#10b981 !important;stroke:none !important;"/><circle cx="16" cy="16" r="2.8" fill="#38bdf8" style="fill:#38bdf8 !important;stroke:none !important;"/></svg>';
-            $pills_html = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid #e2e8f0;width:100%;">'
-                . '<a class="ztds-pill-cert" href="' . esc_url($verify_url) . '" target="_blank" rel="noopener noreferrer" aria-label="Verify ZTDS security certificate for ' . esc_attr($domain) . ' (opens in new tab)" title="Verify ZTDS Level 1 Domain Conformance Certificate for ' . esc_attr($domain) . '" style="display:inline-flex;flex:1 1 auto;min-height:32px;box-sizing:border-box;align-items:center;justify-content:center;gap:5px;padding:6px 10px;border-radius:6px;background:#f0fdf4;border:1px solid #86efac;color:#065f46;font-size:11px;font-weight:600;line-height:1.2;text-decoration:none;white-space:nowrap;transition:all 0.15s ease;">' . $cert_shield_svg . '<span>Verified Certificate (' . esc_html($domain) . ')</span><span aria-hidden="true">&nearr;</span></a>'
-                . '<a class="ztds-pill-reg" href="' . esc_url($reg_url) . '" target="_blank" rel="noopener noreferrer" aria-label="Open ZTDS Official Verified Registry (opens in new tab)" style="display:inline-flex;flex:1 1 auto;min-height:32px;box-sizing:border-box;align-items:center;justify-content:center;gap:5px;padding:6px 10px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;color:#334155;font-size:11px;font-weight:600;line-height:1.2;text-decoration:none;white-space:nowrap;transition:all 0.15s ease;">' . $mini_ztds_svg . '<span>ZTDS&trade; Registry</span><span aria-hidden="true">&nearr;</span></a>'
+            $pills_html = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid #e2e8f0;width:100%;box-sizing:border-box;">'
+                . '<a class="ztds-pill-cert" href="' . esc_url($verify_url) . '" target="_blank" rel="noopener noreferrer" aria-label="Verify ZTDS security certificate for ' . esc_attr($domain) . ' (opens in new tab)" title="Verify ZTDS Level 1 Domain Conformance Certificate for ' . esc_attr($domain) . '" style="display:inline-flex;flex:1 1 180px;max-width:100%;min-height:44px;box-sizing:border-box;align-items:center;justify-content:center;gap:5px;padding:8px 10px;border-radius:6px;background:#f0fdf4;border:1px solid #86efac;color:#065f46;font-size:11px;font-weight:600;line-height:1.25;text-decoration:none;white-space:normal;overflow-wrap:anywhere;text-align:center;transition:all 0.15s ease;">' . $cert_shield_svg . '<span>Verified Certificate (' . esc_html($domain) . ')</span><span aria-hidden="true">&nearr;</span></a>'
+                . '<a class="ztds-pill-reg" href="' . esc_url($reg_url) . '" target="_blank" rel="noopener noreferrer" aria-label="Open ZTDS Official Verified Registry (opens in new tab)" style="display:inline-flex;flex:1 1 140px;max-width:100%;min-height:44px;box-sizing:border-box;align-items:center;justify-content:center;gap:5px;padding:8px 10px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;color:#334155;font-size:11px;font-weight:600;line-height:1.25;text-decoration:none;white-space:normal;overflow-wrap:anywhere;text-align:center;transition:all 0.15s ease;">' . $mini_ztds_svg . '<span>ZTDS&trade; Registry</span><span aria-hidden="true">&nearr;</span></a>'
                 . '</div>';
         }
 
@@ -190,6 +456,9 @@ class ZTDS_WP_Guard {
 
     public function append_ssr_badge_to_form_html($form_html) {
         if (!is_string($form_html) || strpos($form_html, 'ztds-trust-badge') !== false) {
+            return $form_html;
+        }
+        if (preg_match('/data-ztds\s*=\s*["\']false["\']|\bdata-no-ztds\b|woocommerce-(?:checkout|EditAccountForm|form-register)|lost_reset_password/i', $form_html)) {
             return $form_html;
         }
         $badge = self::get_ssr_trust_badge_html();
@@ -248,12 +517,12 @@ class ZTDS_WP_Guard {
     }
 
     /**
-     * Add "Support & Feedback" and "Rate ★★★★★" links to the plugin row on wp-admin/plugins.php
+     * Add "Support & Feedback" and "Rate (5/5)" links to the plugin row on wp-admin/plugins.php
      */
     public function add_plugin_row_meta($links, $file) {
         if (plugin_basename(__FILE__) === $file) {
             $links[] = '<a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:#0284c7;">Support &amp; Feedback</a>';
-            $links[] = '<a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/reviews/#new-post" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:#d97706;" title="Leave a review on WordPress.org">Rate &#9733;&#9733;&#9733;&#9733;&#9733;</a>';
+            $links[] = '<a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/reviews/#new-post" target="_blank" rel="noopener noreferrer" style="font-weight:600;color:#d97706;" title="Leave a review on WordPress.org">Rate (5/5)</a>';
         }
         return $links;
     }
@@ -277,6 +546,8 @@ class ZTDS_WP_Guard {
         $badge_links = get_option('ztds_badge_links', $default_badge) === '1';
         $site_key = get_option('ztds_site_public_key', '');
         $custom_selectors = get_option('ztds_custom_selectors', '');
+        $custom_terms_raw = get_option('ztds_custom_terms', '');
+        $custom_terms = array_values(array_filter(array_map('trim', explode(',', (string) $custom_terms_raw))));
 
         // Generate site key if missing
         if (empty($site_key)) {
@@ -291,6 +562,7 @@ class ZTDS_WP_Guard {
             '.gform_wrapper form',
             'form[id^="gform_"]',
             'form.fluentform',
+            '#commentform',
             'form[data-ztds="true"]'
         );
 
@@ -322,10 +594,14 @@ class ZTDS_WP_Guard {
             'sitePublicKey' => $site_key,
             'siteDomain' => self::get_clean_site_domain(),
             'domainCertToken' => get_option('ztds_domain_cert_token', ''),
+            'customTerms' => $custom_terms,
             'selectors' => $selectors,
             'excludeSelectors' => array(
                 '.search-form',
                 '.woocommerce-form-login',
+                'form.woocommerce-EditAccountForm',
+                'form.woocommerce-form-register',
+                'form.lost_reset_password',
                 '.wp-block-search',
                 'form[action*="wp-login.php"]'
             )
@@ -385,7 +661,8 @@ class ZTDS_WP_Guard {
      */
     public function register_settings() {
         $text_args = array('type' => 'string', 'sanitize_callback' => 'sanitize_text_field');
-        register_setting('ztds_settings_group', 'ztds_license_key', $text_args);
+        $key_args = array('type' => 'string', 'sanitize_callback' => array(__CLASS__, 'sanitize_license_key_input'));
+        register_setting('ztds_settings_group', 'ztds_license_key', $key_args);
         register_setting('ztds_settings_group', 'ztds_profile', $text_args);
         register_setting('ztds_settings_group', 'ztds_routing_mode', $text_args);
         register_setting('ztds_settings_group', 'ztds_team_pin', $text_args);
@@ -393,6 +670,7 @@ class ZTDS_WP_Guard {
         register_setting('ztds_settings_group', 'ztds_badge_links', $text_args);
         register_setting('ztds_settings_group', 'ztds_site_public_key', $text_args);
         register_setting('ztds_settings_group', 'ztds_custom_selectors', $text_args);
+        register_setting('ztds_settings_group', 'ztds_custom_terms', $text_args);
     }
 
     /**
@@ -439,7 +717,25 @@ class ZTDS_WP_Guard {
         $site_key = get_option('ztds_site_public_key', 'ZTDS_DEFAULT_IN_BROWSER_KEY_2026');
         $json_str = '';
 
-        if (strpos($vault_data, 'ztds_v1_kxor:') === 0) {
+        if (strpos($vault_data, 'ztds_v1_gcm:') === 0) {
+            if (!function_exists('openssl_decrypt')) {
+                return '';
+            }
+            $b64 = substr($vault_data, strlen('ztds_v1_gcm:'));
+            $raw = base64_decode($b64, true);
+            if ($raw === false || strlen($raw) <= 28) {
+                return '';
+            }
+            $iv = substr($raw, 0, 12);
+            $tag = substr($raw, -16);
+            $cipher = substr($raw, 12, -16);
+            $gcm_key = substr(str_pad((string) $site_key, 32, '0'), 0, 32);
+            $dec = openssl_decrypt($cipher, 'aes-256-gcm', $gcm_key, OPENSSL_RAW_DATA, $iv, $tag);
+            if ($dec === false || $dec === '') {
+                return '';
+            }
+            $json_str = $dec;
+        } elseif (strpos($vault_data, 'ztds_v1_kxor:') === 0) {
             $body = substr($vault_data, strlen('ztds_v1_kxor:'));
             $iv = '';
             $b64 = $body;
@@ -481,7 +777,7 @@ class ZTDS_WP_Guard {
             if (!is_string($token) || !is_string($val) || strlen($val) > 2000) {
                 continue;
             }
-            if (preg_match('/^(?:\[[A-Z0-9_]{2,32}_\d+\]|email-\d+@ztds-redacted\.org|\+1000555\d{4})$/i', $token)) {
+            if (preg_match('/^(?:\[[A-Z0-9_]{2,32}_\d+\]|email-\d+@ztds-redacted\.org|\+1000555\d{4,8})$/i', $token)) {
                 $clean_map[$token] = $val;
             }
         }
@@ -543,8 +839,8 @@ class ZTDS_WP_Guard {
     }
 
     /**
-     * Mint a client-RAM 1-Tap Staff Lead Card URL (#ztds_seal=ztds_card_v1.<eph_key>.<pin_flag>.<hmac16>.<b64url>)
-     * Fragment (#ztds_seal) never leaves the client browser over HTTP per RFC 3986.
+     * Mint a client-RAM 1-Tap Staff Lead Card URL (#ztds_seal=ztds_card_v2.<eph_key>.<pin_flag>.<iv_b64u>.<ct_plus_tag_b64u>)
+     * Encrypted with AES-256-GCM; fragment (#ztds_seal) never leaves the client browser over HTTP per RFC 3986.
      */
     private function mint_staff_lead_card_url($raw_fields, $ai_safe_summary, $clean_map) {
         if (empty($raw_fields) && empty($clean_map)) {
@@ -552,7 +848,7 @@ class ZTDS_WP_Guard {
         }
         $site_host = wp_parse_url(home_url(), PHP_URL_HOST);
         $payload_arr = array(
-            'v'       => 1,
+            'v'       => 2,
             'site'    => $site_host ? $site_host : 'wordpress',
             'ts'      => gmdate('Y-m-d H:i \U\T\C'),
             'fields'  => is_array($raw_fields) ? $raw_fields : array(),
@@ -566,16 +862,84 @@ class ZTDS_WP_Guard {
         $team_pin = preg_replace('/[^0-9A-Za-z]/', '', (string) get_option('ztds_team_pin', ''));
         $pin_flag = strlen($team_pin) > 0 ? '1' : '0';
         $eph_key = strtolower(wp_generate_password(16, false, false));
+        $b64u = function($bin) {
+            return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+        };
+
+        if (function_exists('openssl_encrypt') && function_exists('random_bytes')) {
+            $iv = random_bytes(12);
+            $tag = '';
+            $aes_key = hash('sha256', $eph_key . ':' . $team_pin, true);
+            $ct = openssl_encrypt($json_ascii, 'aes-256-gcm', $aes_key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+            if ($ct !== false && strlen($tag) === 16) {
+                return home_url('/?ztds_lead_card=1') . '#ztds_seal=ztds_card_v2.' . $eph_key . '.' . $pin_flag . '.' . $b64u($iv) . '.' . $b64u($ct . $tag);
+            }
+        }
+
+        // Legacy v1 fallback only if OpenSSL AES-256-GCM is unavailable
+        $payload_arr['v'] = 1;
+        $json_v1 = wp_json_encode($payload_arr);
         $xor_key = $pin_flag === '1' ? ($eph_key . ':' . $team_pin) : $eph_key;
         $key_len = strlen($xor_key);
-        $json_len = strlen($json_ascii);
+        $json_len = strlen($json_v1);
         $cipher = '';
         for ($i = 0; $i < $json_len; $i++) {
-            $cipher .= chr(ord($json_ascii[$i]) ^ ord($xor_key[$i % $key_len]));
+            $cipher .= chr(ord($json_v1[$i]) ^ ord($xor_key[$i % $key_len]));
         }
-        $b64url = rtrim(strtr(base64_encode($cipher), '+/', '-_'), '=');
+        $b64url = $b64u($cipher);
         $hmac16 = substr(hash_hmac('sha256', $b64url, self::get_admin_vault_secret() . ':' . $eph_key), 0, 16);
         return home_url('/?ztds_lead_card=1') . '#ztds_seal=ztds_card_v1.' . $eph_key . '.' . $pin_flag . '.' . $hmac16 . '.' . $b64url;
+    }
+
+    private static function safe_substr($str, $start, $len) {
+        if (function_exists('mb_substr')) {
+            return mb_substr($str, $start, $len, 'UTF-8');
+        }
+        return substr($str, $start, $len);
+    }
+
+    private static function build_reverse_token_map($clean_map) {
+        $pairs = array();
+        if (!is_array($clean_map)) {
+            return $pairs;
+        }
+        $ordered = array();
+        foreach ($clean_map as $tok => $real_val) {
+            if (is_string($real_val) && strlen(trim($real_val)) >= 2) {
+                $ordered[$tok] = $real_val;
+            }
+        }
+        uasort($ordered, function($a, $b) {
+            return strlen($b) - strlen($a);
+        });
+        foreach ($ordered as $tok => $real_val) {
+            if (!isset($pairs[$real_val])) {
+                $pairs[$real_val] = $tok;
+            }
+        }
+        return $pairs;
+    }
+
+    private static function flatten_post_fields($data, $prefix = '', $depth = 0, &$out = array()) {
+        if (!is_array($data) || $depth > 4 || count($out) >= 64) {
+            return $out;
+        }
+        foreach ($data as $k => $v) {
+            if (count($out) >= 64) {
+                break;
+            }
+            $seg = sanitize_key((string) $k);
+            if ($seg === '') {
+                continue;
+            }
+            $flat_key = $prefix === '' ? $seg : ($prefix . '_' . $seg);
+            if (is_array($v)) {
+                self::flatten_post_fields($v, $flat_key, $depth + 1, $out);
+            } elseif (is_string($v) && strlen(trim($v)) > 0) {
+                $out[$flat_key] = $v;
+            }
+        }
+        return $out;
     }
 
     /**
@@ -595,12 +959,10 @@ class ZTDS_WP_Guard {
             }
             if (strpos($seg, ': ') !== false) {
                 $parts = explode(': ', $seg, 2);
-                $label = self::humanize_field_label($parts[0]);
-                $val = $parts[1];
-                foreach ($clean_map as $tok => $real_val) {
-                    $val = str_replace($tok, $real_val, $val);
-                }
-                $raw_fields[$label] = $val;
+                $raw_key = trim($parts[0]);
+                $label = self::humanize_field_label($raw_key);
+                $val = strtr($parts[1], $clean_map);
+                self::assign_unique_field_label($raw_fields, $label, $raw_key, $val);
             }
         }
         return $this->mint_staff_lead_card_url($raw_fields, $summary, $clean_map);
@@ -631,49 +993,28 @@ class ZTDS_WP_Guard {
         $this->current_request_sealed_vault = $sealed_adm;
         $clean_map = is_array($this->current_request_clean_map) ? $this->current_request_clean_map : array();
 
-        $ignored_keys = array('_ztds_vault_payload', '_wpnonce', '_wp_http_referer', 'action', 'submit');
+        $ignored_keys = array('_ztds_vault_payload', '_wpnonce', '_wp_http_referer', 'action', 'submit', 'g-recaptcha-response', 'h-captcha-response', 'cf-turnstile-response');
         $summary_parts = array();
         $ai_safe_parts = array();
         $raw_fields_ram = array();
 
-        // Sort tokens by real value length descending so Smart CRM mode replaces full strings cleanly before MySQL save
-        $value_to_token = array();
-        foreach ($clean_map as $tok => $real_val) {
-            if (is_string($real_val) && strlen(trim($real_val)) >= 2) {
-                $value_to_token[$tok] = $real_val;
-            }
-        }
-        uasort($value_to_token, function($a, $b) {
-            return strlen($b) - strlen($a);
-        });
+        // Build single-pass longest-first reverse map so Smart CRM values tokenize cleanly before MySQL save
+        $rev_map = self::build_reverse_token_map($clean_map);
 
         // phpcs:ignore WordPress.Security.NonceVerification.Missing
-        foreach ($_POST as $k => $v) {
-            $clean_k = sanitize_key($k);
+        $flat_post = self::flatten_post_fields($_POST);
+        foreach ($flat_post as $clean_k => $v) {
             if (empty($clean_k) || in_array($clean_k, $ignored_keys, true) || strpos($clean_k, '_wpcf7') === 0 || strpos($clean_k, 'gform_') === 0) {
                 continue;
             }
-            if (is_string($v) && strlen(trim($v)) > 0) {
-                $clean_v = sanitize_text_field(wp_unslash($v));
-                $tokenized_v = $clean_v;
-                // Ensure 100% tokenized storage in MySQL even when Smart CRM mode kept Name/Email/Phone in $_POST for outbound CRM
-                foreach ($value_to_token as $tok => $real_val) {
-                    if (strpos($tokenized_v, $real_val) !== false) {
-                        $tokenized_v = str_replace($real_val, $tok, $tokenized_v);
-                    }
-                }
-                // Reconstruct unmasked value in volatile PHP RAM solely for minting the #ztds_seal fragment link
-                $unmasked_v = $clean_v;
-                foreach ($clean_map as $tok => $real_val) {
-                    if (strpos($unmasked_v, $tok) !== false) {
-                        $unmasked_v = str_replace($tok, $real_val, $unmasked_v);
-                    }
-                }
-                $human_label = self::humanize_field_label($clean_k);
-                $raw_fields_ram[$human_label] = mb_substr($unmasked_v, 0, 500);
-                $summary_parts[] = $clean_k . ': ' . mb_substr($tokenized_v, 0, 160);
-                $ai_safe_parts[] = $human_label . ': ' . mb_substr($tokenized_v, 0, 240);
-            }
+            $clean_v = sanitize_text_field(wp_unslash($v));
+            $tokenized_v = !empty($rev_map) ? strtr($clean_v, $rev_map) : $clean_v;
+            // Reconstruct unmasked value in volatile PHP RAM solely for minting the #ztds_seal fragment link (single-pass)
+            $unmasked_v = !empty($clean_map) ? strtr($clean_v, $clean_map) : $clean_v;
+            $human_label = self::humanize_field_label($clean_k);
+            self::assign_unique_field_label($raw_fields_ram, $human_label, $clean_k, self::safe_substr($unmasked_v, 0, 500));
+            $summary_parts[] = $clean_k . ': ' . self::safe_substr($tokenized_v, 0, 160);
+            $ai_safe_parts[] = $human_label . ': ' . self::safe_substr($tokenized_v, 0, 240);
         }
         if (empty($summary_parts)) {
             return;
@@ -697,6 +1038,29 @@ class ZTDS_WP_Guard {
     }
 
     /**
+     * Sanitize native WordPress comment storage (#commentform) before wp_comments MySQL insert
+     */
+    public function scrub_wp_comment_storage($commentdata) {
+        if (!is_array($commentdata) || empty($this->current_request_clean_map) || !is_array($this->current_request_clean_map)) {
+            return $commentdata;
+        }
+        $rev_map = self::build_reverse_token_map($this->current_request_clean_map);
+        if (empty($rev_map)) {
+            return $commentdata;
+        }
+        if (!empty($commentdata['comment_content']) && is_string($commentdata['comment_content'])) {
+            $commentdata['comment_content'] = strtr($commentdata['comment_content'], $rev_map);
+        }
+        $mode = strtolower((string) get_option('ztds_routing_mode', 'smart_crm'));
+        if ($mode === 'strict' || $mode === 'strict_zero_egress') {
+            if (!empty($commentdata['comment_author']) && is_string($commentdata['comment_author'])) {
+                $commentdata['comment_author'] = strtr($commentdata['comment_author'], $rev_map);
+            }
+        }
+        return $commentdata;
+    }
+
+    /**
      * Scrub Flamingo inbound messages before they are written to WordPress MySQL (wp_posts / wp_postmeta)
      * Ensures zero raw PII in MySQL even when Smart CRM Mode passes contact identity to outbound CRM/Email.
      */
@@ -704,8 +1068,11 @@ class ZTDS_WP_Guard {
         if (!is_array($args) || empty($this->current_request_clean_map)) {
             return $args;
         }
-        $clean_map = $this->current_request_clean_map;
-        $replace_fn = function($val) use (&$replace_fn, $clean_map) {
+        $rev_map = self::build_reverse_token_map($this->current_request_clean_map);
+        if (empty($rev_map)) {
+            return $args;
+        }
+        $replace_fn = function($val) use (&$replace_fn, $rev_map) {
             if (is_array($val)) {
                 foreach ($val as $k => $v) {
                     $val[$k] = $replace_fn($v);
@@ -713,11 +1080,7 @@ class ZTDS_WP_Guard {
                 return $val;
             }
             if (is_string($val) && $val !== '') {
-                foreach ($clean_map as $tok => $real_val) {
-                    if ($real_val !== '' && strpos($val, $real_val) !== false) {
-                        $val = str_replace($real_val, $tok, $val);
-                    }
-                }
+                return strtr($val, $rev_map);
             }
             return $val;
         };
@@ -941,7 +1304,7 @@ class ZTDS_WP_Guard {
     </main>
 
     <script>
-    (function() {
+    (async function() {
         var rawHash = window.location.hash || '';
         // Strip fragment from browser URL bar immediately after reading into volatile closure RAM
         if (rawHash && window.history && window.history.replaceState) {
@@ -963,7 +1326,7 @@ class ZTDS_WP_Guard {
         var copyAiBtn = document.getElementById('ztds_copy_ai_btn');
         var statusBadge = document.getElementById('ztds_card_status_badge');
 
-        var match = rawHash.match(/ztds_seal=(ztds_card_v1\.[A-Za-z0-9._-]+)/);
+        var match = rawHash.match(/ztds_seal=(ztds_card_v[12]\.[A-Za-z0-9._-]+)/);
         if (!match) {
             emptyErr.style.display = 'block';
             return;
@@ -974,26 +1337,78 @@ class ZTDS_WP_Guard {
             emptyErr.style.display = 'block';
             return;
         }
+        var sealVer = parts[0];
         var ephKey = parts[1];
         var pinFlag = parts[2];
-        var hmac16 = parts[3];
-        var b64url = parts.slice(4).join('.');
+        var part3 = parts[3];
+        var part4 = parts.slice(4).join('.');
         var storageKey = 'ztds_staff_pin_' + window.location.hostname;
 
-        function decodeWithPin(pinVal) {
+        function b64uToBytes(str) {
+            var b64 = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+            while (b64.length % 4 !== 0) { b64 += '='; }
+            var bin = atob(b64);
+            var bytes = new Uint8Array(bin.length);
+            for (var i = 0; i < bin.length; i++) {
+                bytes[i] = bin.charCodeAt(i);
+            }
+            return bytes;
+        }
+
+        function safeJsonParse(jsonStr) {
+            return JSON.parse(jsonStr, function(k, v) {
+                return (k === '__proto__' || k === 'constructor' || k === 'prototype') ? undefined : v;
+            });
+        }
+
+        async function decodeWithPin(pinVal) {
             try {
-                var b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
-                while (b64.length % 4 !== 0) { b64 += '='; }
-                var cipher = atob(b64);
-                var cleanPin = String(pinVal || '').replace(/[^0-9A-Za-z]/g, '');
-                var xorKey = (pinFlag === '1' && cleanPin) ? (ephKey + ':' + cleanPin) : ephKey;
-                var out = '';
-                for (var i = 0; i < cipher.length; i++) {
-                    out += String.fromCharCode(cipher.charCodeAt(i) ^ xorKey.charCodeAt(i % xorKey.length));
+                var cleanPin = (pinFlag === '1') ? String(pinVal || '').replace(/[^0-9A-Za-z]/g, '') : '';
+                if (pinFlag === '1' && !cleanPin) {
+                    return null;
                 }
-                var parsed = JSON.parse(out);
-                if (!parsed || typeof parsed !== 'object' || parsed.v !== 1) return null;
-                return parsed;
+
+                if (sealVer === 'ztds_card_v2') {
+                    if (!window.crypto || !window.crypto.subtle) {
+                        return null;
+                    }
+                    var ivBytes = b64uToBytes(part3);
+                    var ctAndTagBytes = b64uToBytes(part4);
+                    if (ivBytes.length !== 12 || ctAndTagBytes.length < 16) {
+                        return null;
+                    }
+                    var keyMaterial = new TextEncoder().encode(ephKey + ':' + cleanPin);
+                    var keyHash = await window.crypto.subtle.digest('SHA-256', keyMaterial);
+                    var aesKey = await window.crypto.subtle.importKey('raw', keyHash, { name: 'AES-GCM' }, false, ['decrypt']);
+                    var plainBuf = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: ivBytes }, aesKey, ctAndTagBytes);
+                    var outV2 = new TextDecoder('utf-8').decode(plainBuf);
+                    var parsedV2 = safeJsonParse(outV2);
+                    if (!parsedV2 || typeof parsedV2 !== 'object' || (parsedV2.v !== 2 && parsedV2.v !== 1)) {
+                        return null;
+                    }
+                    return { data: parsedV2, isAuthenticatedV2: true };
+                }
+
+                // Legacy ztds_card_v1 fallback (unauthenticated XOR obfuscation)
+                var cipherBytes = b64uToBytes(part4);
+                var xorKey = (pinFlag === '1' && cleanPin) ? (ephKey + ':' + cleanPin) : ephKey;
+                var outBytes = new Uint8Array(cipherBytes.length);
+                for (var i = 0; i < cipherBytes.length; i++) {
+                    outBytes[i] = cipherBytes[i] ^ xorKey.charCodeAt(i % xorKey.length);
+                }
+                var outV1 = '';
+                if (typeof TextDecoder !== 'undefined') {
+                    outV1 = new TextDecoder('utf-8').decode(outBytes);
+                } else {
+                    var bin = '';
+                    for (var j = 0; j < outBytes.length; j++) {
+                        bin += String.fromCharCode(outBytes[j]);
+                    }
+                    outV1 = decodeURIComponent(escape(bin));
+                }
+                var parsedV1 = safeJsonParse(outV1);
+                if (!parsedV1 || typeof parsedV1 !== 'object' || parsedV1.v !== 1) return null;
+                return { data: parsedV1, isAuthenticatedV2: false };
             } catch (e) {
                 return null;
             }
@@ -1008,11 +1423,18 @@ class ZTDS_WP_Guard {
             });
         }
 
-        function renderLeadCard(data) {
+        function renderLeadCard(data, isAuthenticatedV2) {
             pinGate.style.display = 'none';
             leadContent.style.display = 'block';
-            if (statusBadge && hmac16) {
-                statusBadge.textContent = 'VERIFIED RAM SEAL · ' + hmac16.slice(0, 8).toUpperCase();
+            if (statusBadge) {
+                if (isAuthenticatedV2) {
+                    statusBadge.textContent = 'AUTHENTICATED RAM SEAL · AES-256-GCM';
+                } else {
+                    statusBadge.textContent = 'LEGACY SEAL (UNVERIFIED)';
+                    statusBadge.style.background = 'rgba(245, 158, 11, 0.14)';
+                    statusBadge.style.borderColor = 'rgba(245, 158, 11, 0.45)';
+                    statusBadge.style.color = '#fbbf24';
+                }
             }
 
             var fields = data.fields || {};
@@ -1144,20 +1566,20 @@ class ZTDS_WP_Guard {
             var cachedPin = '';
             try { cachedPin = localStorage.getItem(storageKey) || ''; } catch (_) {}
             if (cachedPin) {
-                var unlocked = decodeWithPin(cachedPin);
+                var unlocked = await decodeWithPin(cachedPin);
                 if (unlocked) {
-                    renderLeadCard(unlocked);
+                    renderLeadCard(unlocked.data, unlocked.isAuthenticatedV2);
                     return;
                 }
             }
             pinGate.style.display = 'block';
-            function attemptUnlock() {
+            async function attemptUnlock() {
                 var val = pinInput.value.trim();
-                var res = decodeWithPin(val);
+                var res = await decodeWithPin(val);
                 if (res) {
                     try { localStorage.setItem(storageKey, val); } catch (_) {}
                     pinError.style.display = 'none';
-                    renderLeadCard(res);
+                    renderLeadCard(res.data, res.isAuthenticatedV2);
                 } else {
                     pinError.style.display = 'block';
                 }
@@ -1165,12 +1587,12 @@ class ZTDS_WP_Guard {
             pinSubmit.addEventListener('click', attemptUnlock);
             pinInput.addEventListener('keydown', function(e) { if (e.key === 'Enter') attemptUnlock(); });
         } else {
-            var decoded = decodeWithPin('');
+            var decoded = await decodeWithPin('');
             if (decoded) {
-                renderLeadCard(decoded);
+                renderLeadCard(decoded.data, decoded.isAuthenticatedV2);
             } else {
                 emptyErr.style.display = 'block';
-                emptyErr.textContent = 'Could not unseal lead card in browser RAM. The link may be truncated.';
+                emptyErr.textContent = 'Could not unseal lead card in browser RAM. The link may be truncated or tampered.';
             }
         }
     })();
@@ -1197,6 +1619,23 @@ class ZTDS_WP_Guard {
     }
 
     /**
+     * Store a field label/value pair into $fields without overwriting an existing label
+     */
+    private static function assign_unique_field_label(&$fields, $label, $raw_key, $value) {
+        $candidate = $label;
+        if (array_key_exists($candidate, $fields)) {
+            $suffix = trim((string) $raw_key);
+            $candidate = $suffix !== '' ? ($label . ' (' . $suffix . ')') : $label;
+            $counter = 2;
+            while (array_key_exists($candidate, $fields)) {
+                $candidate = $label . ' #' . $counter;
+                $counter++;
+            }
+        }
+        $fields[$candidate] = $value;
+    }
+
+    /**
      * Convert technical form field names (e.g. text-799, email-257, textarea-552) into clean human-readable labels
      */
     private static function humanize_field_label($raw_key) {
@@ -1204,7 +1643,10 @@ class ZTDS_WP_Guard {
         if (strpos($k, 'email') !== false || strpos($k, 'mail') !== false) {
             return 'Email';
         }
-        if (strpos($k, 'tel') !== false || strpos($k, 'phone') !== false || strpos($k, 'mobile') !== false) {
+        if (strpos($k, 'mobile') !== false) {
+            return 'Mobile Phone';
+        }
+        if (strpos($k, 'tel') !== false || strpos($k, 'phone') !== false) {
             return 'Phone';
         }
         if (strpos($k, 'textarea') !== false || strpos($k, 'message') !== false || strpos($k, 'comment') !== false || strpos($k, 'notes') !== false) {
@@ -1212,6 +1654,12 @@ class ZTDS_WP_Guard {
         }
         if (strpos($k, 'subject') !== false || strpos($k, 'topic') !== false) {
             return 'Subject';
+        }
+        if (strpos($k, 'first_name') !== false || strpos($k, 'first-name') !== false || strpos($k, 'firstname') !== false) {
+            return 'First Name';
+        }
+        if (strpos($k, 'last_name') !== false || strpos($k, 'last-name') !== false || strpos($k, 'lastname') !== false) {
+            return 'Last Name';
         }
         if (strpos($k, 'name') !== false || preg_match('/^text-\d+$/', $k)) {
             return 'Name';
@@ -1299,6 +1747,7 @@ class ZTDS_WP_Guard {
         $badge_links = get_option('ztds_badge_links', $default_badge);
         $site_key = get_option('ztds_site_public_key', '');
         $custom_selectors = get_option('ztds_custom_selectors', '');
+        $custom_terms = get_option('ztds_custom_terms', '');
         $cert_info = self::ensure_domain_certificate(false);
         $site_domain = $cert_info['domain'];
         $domain_cert_url = 'https://ztds.ai/verify/?domain=' . rawurlencode($site_domain) . (!empty($cert_info['token']) ? '#cert=' . rawurlencode($cert_info['token']) : '');
@@ -1384,7 +1833,7 @@ class ZTDS_WP_Guard {
                             <span>ZTDS™ Registry</span><span aria-hidden="true">&nearr;</span>
                         </a>
                         <a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/" target="_blank" rel="noopener noreferrer" style="display:inline-flex; align-items:center; gap:6px; padding:6px 12px; border-radius:8px; background:rgba(30, 41, 59, 0.9); border:1px solid #475569; color:#e2e8f0; font-size:12px; font-weight:600; text-decoration:none;">Support &amp; Feedback</a>
-                        <a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/reviews/#new-post" target="_blank" rel="noopener noreferrer" aria-label="Rate PrivacyScrubber ZTDS Guard 5 stars on WordPress.org" style="display:inline-flex; align-items:center; gap:6px; padding:6px 12px; border-radius:8px; background:rgba(245, 158, 11, 0.14); border:1px solid rgba(245, 158, 11, 0.45); color:#fbbf24; font-size:12px; font-weight:700; text-decoration:none;">Rate <span aria-hidden="true">&#9733;&#9733;&#9733;&#9733;&#9733;</span></a>
+                        <a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/reviews/#new-post" target="_blank" rel="noopener noreferrer" aria-label="Rate PrivacyScrubber ZTDS Guard 5 stars on WordPress.org" style="display:inline-flex; align-items:center; gap:6px; padding:6px 12px; border-radius:8px; background:rgba(245, 158, 11, 0.14); border:1px solid rgba(245, 158, 11, 0.45); color:#fbbf24; font-size:12px; font-weight:700; text-decoration:none;">Rate <span>(5/5)</span></a>
                     </div>
                 </div>
 
@@ -1437,8 +1886,15 @@ class ZTDS_WP_Guard {
                     <tr>
                         <th scope="row"><label for="ztds_license_key">License Key</label></th>
                         <td>
-                            <input type="text" id="ztds_license_key" name="ztds_license_key" value="<?php echo esc_attr($license_key); ?>" class="regular-text" placeholder="PS-SDK-XXXX or PS-TEAMS-XXXX">
-                            <p class="description">Enter your PrivacyScrubber Developer SDK ($299/mo) or TEAMS ($99/mo) key to unlock unlimited character throughput and all 30 industry profiles.</p>
+                            <input type="text" id="ztds_license_key" name="ztds_license_key" value="<?php echo esc_attr($license_key); ?>" class="regular-text" placeholder="PS-SDK-XXXX or PS-TEAMS-XXXX (or paste activation URL)">
+                            <p class="description">
+                                Enter your PrivacyScrubber Developer SDK ($299/mo) or TEAMS ($99/mo) key (or paste your activation URL) to unlock unlimited character throughput and all 30 industry profiles.
+                                <?php if (!$is_pro) : ?>
+                                    <a href="https://privacyscrubber.com/pricing/?tier=teams&amp;trial=true&amp;utm_source=wp_guard_admin&amp;utm_medium=license_row" target="_blank" rel="noopener noreferrer" style="font-weight:600; margin-left:4px;">Start 7-Day B2B Trial &nearr;</a>
+                                    &middot;
+                                    <a href="https://privacyscrubber.com/pricing/?tier=sdk&amp;utm_source=wp_guard_admin&amp;utm_medium=license_row" target="_blank" rel="noopener noreferrer" style="font-weight:600;">Developer SDK &amp; TEAMS Plans &nearr;</a>
+                                <?php endif; ?>
+                            </p>
                         </td>
                     </tr>
 
@@ -1516,6 +1972,14 @@ class ZTDS_WP_Guard {
                                 echo self::get_ssr_trust_badge_html(true);
                                 ?>
                             </div>
+                        </td>
+                    </tr>
+
+                    <tr>
+                        <th scope="row"><label for="ztds_custom_terms">Custom Confidential Terms</label></th>
+                        <td>
+                            <input type="text" id="ztds_custom_terms" name="ztds_custom_terms" value="<?php echo esc_attr($custom_terms); ?>" class="regular-text" placeholder="Project Helios, Client Acme, Internal Code 99">
+                            <p class="description">Comma-separated proprietary names, project codenames, or confidential phrases to mask as <code>[CUSTOM_1]</code> before form submission.</p>
                         </td>
                     </tr>
 
@@ -1644,7 +2108,7 @@ class ZTDS_WP_Guard {
             </div>
 
             <p style="margin-top: 16px; color: #64748b; font-size: 13px;">
-                If <strong>PrivacyScrubber ZTDS Guard</strong> helps protect your WordPress forms, please consider leaving a <a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/reviews/#new-post" target="_blank" rel="noopener noreferrer" style="color: #0284c7; font-weight: 600; text-decoration: none;">&#9733;&#9733;&#9733;&#9733;&#9733; review on WordPress.org</a> or opening a <a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/" target="_blank" rel="noopener noreferrer" style="color: #0284c7; font-weight: 600; text-decoration: none;">support thread</a> if you need assistance.
+                If <strong>PrivacyScrubber ZTDS Guard</strong> helps protect your WordPress forms, please consider leaving a <a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/reviews/#new-post" target="_blank" rel="noopener noreferrer" style="color: #0284c7; font-weight: 600; text-decoration: none;">5-star review on WordPress.org</a> or opening a <a href="https://wordpress.org/support/plugin/privacyscrubber-ztds-guard/" target="_blank" rel="noopener noreferrer" style="color: #0284c7; font-weight: 600; text-decoration: none;">support thread</a> if you need assistance.
             </p>
         </div>
         <?php

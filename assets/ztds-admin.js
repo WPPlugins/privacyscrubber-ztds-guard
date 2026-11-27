@@ -4,7 +4,7 @@
  * Runs exclusively in the authorized administrator's browser RAM.
  * Decrypts Dual-Envelope token maps using local keys.
  * 
- * @version 2.5.0
+ * @version 2.5.5
  * @license GPL-2.0+ / Commercial
  */
 
@@ -399,9 +399,17 @@
                     return;
                 }
                 var res = txt.replace(/\n*---\n\[PrivacyScrubber ZTDS Guard[\s\S]*$/, '').replace(/Vault Payload:\s*\S+/g, '').trim();
-                Object.keys(map).forEach(function(k) {
-                    res = res.split(k).join(map[k]);
+                var keys = Object.keys(map).filter(function(k) {
+                    return k.length > 0 && typeof map[k] === 'string';
+                }).sort(function(a, b) {
+                    return b.length - a.length;
                 });
+                if (keys.length > 0) {
+                    var re = new RegExp(keys.map(escapeRegex).join('|'), 'g');
+                    res = res.replace(re, function(matched) {
+                        return Object.prototype.hasOwnProperty.call(map, matched) ? map[matched] : matched;
+                    });
+                }
                 out.style.display = 'block';
                 out.style.borderColor = '#10b981';
                 out.textContent = res;

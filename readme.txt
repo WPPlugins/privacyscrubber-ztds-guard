@@ -3,9 +3,9 @@ Contributors: moxno
 Donate link: https://privacyscrubber.com/integrations/wordpress/
 Tags: privacy, gdpr, hipaa, security, contact-form-7
 Requires at least: 6.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.5.0
+Stable tag: 2.5.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -69,7 +69,7 @@ Every time a visitor submits a form on your WordPress site, sensitive personal d
 
 = External Services & Privacy Disclosure =
 
-This plugin executes 100% locally in the visitor's browser and does **not** transmit any form data, visitor PII, or telemetry to any external server. Optional verification badge links to `https://privacyscrubber.com/integrations/wordpress/` and `https://ztds.ai/` are disabled by default and strictly controlled by the site administrator under **Settings -> PrivacyScrubber ZTDS**.
+This plugin executes 100% locally in the visitor's browser and WordPress PHP runtime and does **not** transmit any form data, visitor PII, telemetry, or automatic background HTTP requests to any external server. Domain verification seals use deterministic offline local signatures (`ztds.ai/verify/?domain=...`), and optional frontend verification badge links to `https://privacyscrubber.com/integrations/wordpress/` and `https://ztds.ai/` are disabled by default and strictly controlled by the site administrator under **Settings -> PrivacyScrubber ZTDS**.
 
 == Installation ==
 
@@ -123,6 +123,19 @@ Yes. This plugin provides the complete **ZTDS RFC v1.0 Reference Form Guard** (`
 3. PrivacyScrubber ZTDS Guard Admin Cockpit — configure Smart CRM & Email Safe Mode, optional 1-Tap Staff Card PIN, General/Medical profiles, and Dual-Key Admin Vault backup.
 
 == Changelog ==
+
+= 2.5.5 =
+* Compatibility verified with WordPress 7.2.
+* Synchronized ZTDS RFC v1.0 & IETF draft-02 client-RAM PII detection rules (UK HMRC NINO parity, Luhn PAN validation, and 7-plane key sync).
+
+= 2.5.4 =
+* Synchronized ZTDS RFC v1.0 reference baseline engine with v2.5.4.
+
+= 2.5.3 =
+* Synchronized ZTDS RFC v1.0 reference baseline engine with v2.5.3.
+
+= 2.5.1 =
+* Synchronized ZTDS RFC v1.0 reference baseline engine with v2.5.1.
 
 = 2.5.0 =
 * Synchronized Plane 6 ZTDS RFC v1.0 Form Guard engine and cross-plane cryptographic receipt schema with the PrivacyScrubber v2.5.0 unified ecosystem release.

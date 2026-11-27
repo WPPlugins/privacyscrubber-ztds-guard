@@ -6,7 +6,7 @@
  * Zero server data transmission. Zero external network dependencies.
  * Conforms to IETF Standards Track & U.S. / International Patents Pending.
  * 
- * @version 2.5.0
+ * @version 2.5.5
  * @license GPL-2.0+ / Commercial
  */
 
@@ -28,6 +28,7 @@
         sitePublicKey: '',
         siteDomain: '',
         domainCertToken: '',
+        customTerms: [],
         selectors: [
             'form.wpcf7-form',
             'form.wpforms-form',
@@ -35,11 +36,15 @@
             '.gform_wrapper form',
             'form[id^="gform_"]',
             'form.fluentform',
+            '#commentform',
             'form[data-ztds="true"]'
         ],
         excludeSelectors: [
             '.search-form',
             '.woocommerce-form-login',
+            'form.woocommerce-EditAccountForm',
+            'form.woocommerce-form-register',
+            'form.lost_reset_password',
             '.wp-block-search',
             'form[action*="wp-login.php"]'
         ]
@@ -52,43 +57,112 @@
     if (!Array.isArray(config.excludeSelectors)) config.excludeSelectors = defaultConfig.excludeSelectors.slice();
 
     // --- Embedded Core Regex Rules (Zero-Dependency Standalone Fallback) ---
+    function passesCardChecksum(numStr) {
+        var digits = String(numStr || '').replace(/\D/g, '');
+        if (digits.length < 13 || digits.length > 19 || /^(\d)\1+$/.test(digits)) return false;
+        var sum = 0;
+        var alt = false;
+        for (var i = digits.length - 1; i >= 0; i--) {
+            var n = parseInt(digits.charAt(i), 10);
+            if (alt) {
+                n *= 2;
+                if (n > 9) n -= 9;
+            }
+            sum += n;
+            alt = !alt;
+        }
+        return (sum % 10) === 0;
+    }
+
+    function passesIsraeliIdChecksum(numStr) {
+        var digits = String(numStr || '').replace(/\D/g, '');
+        if (digits.length < 8 || digits.length > 9 || /^0+$/.test(digits) || /^(\d)\1+$/.test(digits)) return false;
+        if (/^(?:19|20)\d{6}$/.test(digits)) return false;
+        var padded = ('000000000' + digits).slice(-9);
+        var sum = 0;
+        for (var i = 0; i < 9; i++) {
+            var d = parseInt(padded.charAt(i), 10) * ((i % 2) + 1);
+            sum += d > 9 ? (d - 9) : d;
+        }
+        return (sum % 10) === 0;
+    }
+
     var BASE_RULES = [
         // 0. API Keys, Cloud Credentials, JWTs & Private Keys
         { type: 'SECRET', regex: /-----BEGIN (?:RSA |EC |PGP |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----[\s\S]{10,8192}?-----END (?:RSA |EC |PGP |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/g },
         { type: 'SECRET', regex: /\b(?:sk-ant-(?:api\d{2}|admin\d{2}|sid\d{2})-[a-zA-Z0-9_-]{16,128}|(?:sk|pk)-(?:proj-)?[a-zA-Z0-9_-]{20,}|(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA)[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|(?:ghp|gho|ghu|ghs|ghr|glpat|xox[baprs])[-_][A-Za-z0-9_-]{10,}|github_pat_[a-zA-Z0-9]{20,30}_[a-zA-Z0-9]{40,80}|(?:[rs]k)_(?:test|live)_[a-zA-Z0-9]{10,}|eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,})\b/g },
-        // 1. Credit Card Numbers (standard 13-19 digits)
-        { type: 'CREDIT_CARD', regex: /\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|3(?:0[0-5]|[68][0-9])[0-9]{11}|6(?:011|5[0-9]{2})[0-9]{12}|(?:2131|1800|35\d{3})\d{11})\b/g },
-        { type: 'CREDIT_CARD', regex: /\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{2,4}\b/g },
+        // 1. Credit Card Numbers (standard 13-19 digits, checksum validated)
+        { type: 'CREDIT_CARD', regex: /\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|3(?:0[0-5]|[68][0-9])[0-9]{11}|6(?:011|5[0-9]{2})[0-9]{12}|(?:2131|1800|35\d{3})\d{11})\b/g, validate: passesCardChecksum },
+        { type: 'CREDIT_CARD', regex: /\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{2,4}\b/g, validate: passesCardChecksum },
         // 2. Email Addresses
         { type: 'EMAIL', regex: /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.[A-Za-z]{2,24}\b/g },
-        // 3. Phone Numbers (International, US, UK, EU, Israel)
-        { type: 'PHONE', regex: /(?:\+|00)[1-9]\d{0,3}[-.\s]?\(?\d{1,4}\)?[-.\s]?\d{1,4}[-.\s]?\d{1,9}\b/g },
-        { type: 'PHONE', regex: /\b(?:\+?1[-.\s]?)?\(?[2-9]\d{2}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g },
-        { type: 'PHONE', regex: /(?<!\w)(?:(?:\+972[-.\s]?|0)(?:5[0-9]|[23489]|7[2346789]))[-.\s]?\d{3}[-.\s]?\d{4}\b/g },
-        // 4. US Social Security Numbers (SSN)
-        { type: 'SSN', regex: /\b(?!000|666|9\d{2})\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}\b/g },
-        // 5. National IDs (Israel Teudat Zehut, UK NIN, Spanish DNI/NIE, Brazilian CPF, Indian PAN)
-        { type: 'ID', regex: /(?:(?:\b(?:ת\.?ז\.?|מספר\s+זהות|Teudat\s+Zehut|TZ|SSN|NIN|SIN|CPF)\s*[:#=-]?\s*)|\b(?<!\d))(\d{8,9})\b(?!\d)/gi },
-        { type: 'ID', regex: /\b[A-CEGHJ-PR-TW-Z]{2}[- ]?\d{2}[- ]?\d{2}[- ]?\d{2}[- ]?[A-DFM]?\b/gi },
-        { type: 'ID', regex: /\b(?:\d{8}[A-HJ-NP-TV-Z]|[XYZ]\d{7}[A-HJ-NP-TV-Z]|\d{3}\.\d{3}\.\d{3}-\d{2}|[A-Z]{5}\d{4}[A-Z])\b/g },
-        // 6. Bank IBANs & Crypto Wallets
+        // 3. Bank IBANs & Crypto Wallets (MUST run before Phone/ID rules so IBAN digits are never sliced mid-account)
         { type: 'BANK_ACCOUNT', regex: /\b[A-Z]{2}\d{2}[- ]?[A-Z0-9]{4}[- ]?(?:[A-Z0-9]{4}[- ]?){2,6}[A-Z0-9]{1,4}\b/g },
         { type: 'CRYPTO_WALLET', regex: /\b(?:0x[a-fA-F0-9]{40}|bc1[ac-hj-np-z02-9]{25,87})\b/g },
-        // 7. IPv4 & IPv6 Addresses
+        // 4. Labeled National IDs (MUST run before Phone rules so 9-digit Israeli IDs starting with 02/03/04/05/08/09 tokenize as ID)
+        { type: 'ID', useCaptureGroup: true, regex: /(?<=^|[^\p{L}\p{N}_])(?:\u05EA\u05E2\u05D5\u05D3\u05EA\s+\u05D6\u05D4\u05D5\u05EA|\u05EA\.?\u05D6\.?|\u05EA["\u05F4'\u2019\u05F3]\u05D6|\u05DE\u05E1\u05E4\u05E8\s+\u05D6\u05D4\u05D5\u05EA|\u05DE\.?\u05D6\.?|Teudat[\s-]+Zehut|T\.?Z\.?|TZ|NIN|SIN|CPF)\s*[:#=-]?\s*(\d{7,8}-?\d|\d{8,9})(?![\p{L}\p{N}_\d])/giu, validate: function(cleanVal) {
+            var digits = String(cleanVal || '').replace(/\D/g, '');
+            return /^\d{8,9}$/.test(digits) ? passesIsraeliIdChecksum(digits) : true;
+        } },
+        // 5. Phone Numbers (International, US, UK, EU, Israel)
+        { type: 'PHONE', regex: /(?<![A-Za-z0-9-])(?:\+|00)[1-9]\d{0,3}[-.\s]?\(?\d{1,4}\)?[-.\s]?\d{1,4}[-.\s]?\d{1,9}\b/g },
+        { type: 'PHONE', regex: /\b(?:\+?1[-.\s]?)?\(?[2-9]\d{2}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g },
+        { type: 'PHONE', regex: /(?<!\w)(?:(?:\+972[-.\s]?|0)(?:5[0-9]|[23489]|7[2346789]))[-.\s]?\d{3}[-.\s]?\d{4}\b/g },
+        // 6. US Social Security Numbers (SSN)
+        { type: 'SSN', regex: /\b(?!000|666|9\d{2})\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}\b/g },
+        // 7. Unlabeled / International National IDs (Israel Teudat Zehut, UK NIN, Spanish DNI/NIE, Brazilian CPF, Indian PAN)
+        { type: 'ID', regex: /(?<=^|[^\p{L}\p{N}_\d])(\d{7,8}-\d|\d{8,9})(?![\p{L}\p{N}_\d])/gu, validate: function(cleanVal) {
+            var digits = String(cleanVal || '').replace(/\D/g, '');
+            return /^\d{8,9}$/.test(digits) ? passesIsraeliIdChecksum(digits) : true;
+        } },
+        { type: 'ID', regex: /\b(?:QQ|(?!BG|GB|NK|KN|TN|NT|ZZ)[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z])[- ]?\d{2}[- ]?\d{2}[- ]?\d{2}[- ]?[A-DFM]\b/gi },
+        { type: 'ID', regex: /\b(?:\d{8}[A-HJ-NP-TV-Z]|[XYZ]\d{7}[A-HJ-NP-TV-Z]|\d{3}\.\d{3}\.\d{3}-\d{2}|[A-Z]{5}\d{4}[A-Z])\b/g },
+        // 8. IPv4 & IPv6 Addresses
         { type: 'IP', regex: /\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b/g },
         { type: 'IP', regex: /\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b/g },
-        // 8. Personal Full Names (Capitalized First + Last Name, optional salutation)
+        // 9. Personal Full Names (Latin and Labeled Hebrew/RTL Full Names)
+        { type: 'NAME', useCaptureGroup: true, regex: /(?<=^|[^\p{L}\p{N}_])(?:Name|Patient|Contact|Client|Full\s+Name|First\s+Name|Customer|\u05E9\u05DD(?:\s+\u05DE\u05DC\u05D0)?|\u05DE\u05D8\u05D5\u05E4\u05DC|\u05DC\u05E7\u05D5\u05D7|\u05E0\u05E6\u05D9\u05D2)\s*[:#-]\s*([\u0590-\u05FF][\u0590-\u05FF'\u05F3"\u05F4-]{1,20}(?:\s+[\u0590-\u05FF][\u0590-\u05FF'\u05F3"\u05F4-]{1,24}){1,2})(?=$|[^\p{L}\p{N}_])/giu },
         { type: 'NAME', regex: /\b(?:(?:Mr|Mrs|Ms|Dr|Prof)\.?\s+)?[A-Z][a-z]{1,20}(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]{1,24}\b/g }
     ];
 
-    // Medical / HIPAA additions if profile is Medical
+    // Specialized Vertical Additions
     var MEDICAL_RULES = [
-        { type: 'HEALTH_MRN', regex: /(?<=\b(?:MRN|Medical\s+Record|Patient\s+ID|Chart)\s*[:#=-]?\s*)[A-Z0-9-]{6,16}\b/gi },
-        { type: 'DIAGNOSIS', regex: /\b(?:diagnosed\s+with|symptoms?\s+of|treatment\s+for|suffering\s+from)\s+([A-Za-z0-9\s-]{4,30})\b/gi }
+        { type: 'HEALTH_MRN', regex: /(?<=\b(?:MRN|Medical\s+Record|Patient\s+ID|Chart|NHS|NPI)\s*[:#=-]?\s*)[A-Z0-9-]{5,18}\b/gi },
+        { type: 'DIAGNOSIS', useCaptureGroup: true, regex: /\b(?:diagnosed\s+with|symptoms?\s+of|treatment\s+for|suffering\s+from)\s+([A-Za-z0-9\s-]{4,36})(?=[.,;!\n]|$)/gi }
     ];
 
+    var WP_SECTOR_PATTERNS = {
+        medical: MEDICAL_RULES,
+        legal: [
+            { type: 'LEGAL_MATTER', useCaptureGroup: true, regex: /\b(?:Matter|Docket|Case|Bates|Claim|Bar)\s*(?:No\.?|Number|ID|#)?\s*:?\s*([A-Z0-9][A-Z0-9.:/-]{3,28})\b/gi }
+        ],
+        finance: [
+            { type: 'SWIFT_BIC', useCaptureGroup: true, regex: /\b(?:SWIFT|BIC)\s*[:#=-]?\s*([A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b/g },
+            { type: 'ROUTING_NO', useCaptureGroup: true, regex: /\b(?:Routing|ABA|Sort\s+Code)\s*(?:No\.?|Number|#|:)?\s*(\d{2}-\d{2}-\d{2}|\d{9})\b/gi },
+            { type: 'TAX_ID', useCaptureGroup: true, regex: /\b(?:EIN|FEIN|TIN|VAT|UTR)\s*(?:No\.?|Number|ID|#|:)?\s*([A-Z]{0,2}\d{2}[- ]?\d{7}|[A-Z]{2}\d{8,12})\b/gi }
+        ],
+        accounting: [
+            { type: 'TAX_ID', useCaptureGroup: true, regex: /\b(?:EIN|FEIN|TIN|VAT|UTR|Tax\s+ID)\s*(?:No\.?|Number|ID|#|:)?\s*([A-Z]{0,2}\d{2}[- ]?\d{7}|[A-Z]{2}\d{8,12}|\d{9})\b/gi },
+            { type: 'ROUTING_NO', useCaptureGroup: true, regex: /\b(?:Routing|ABA|Sort\s+Code|Ledger\s+Acct)\s*(?:No\.?|Number|#|:)?\s*(\d{2}-\d{2}-\d{2}|\d{8,12})\b/gi }
+        ],
+        insurance: [
+            { type: 'POLICY_ID', useCaptureGroup: true, regex: /\b(?:Policy|Claim|Member|Group)\s*(?:No\.?|Number|ID|#)?\s*:?\s*([A-Z0-9][A-Z0-9-]{4,24})\b/gi }
+        ],
+        realestate: [
+            { type: 'ESCROW_ID', useCaptureGroup: true, regex: /\b(?:Escrow|Parcel|APN|MLS|Deed|Folio)\s*(?:No\.?|Number|ID|#)?\s*:?\s*([A-Z0-9][A-Z0-9.-]{4,24})\b/gi }
+        ],
+        hr: [
+            { type: 'EMPLOYEE_ID', useCaptureGroup: true, regex: /\b(?:Employee|Staff|Candidate|Payroll)\s*(?:No\.?|Number|ID|#)?\s*:?\s*([A-Z0-9][A-Z0-9-]{3,20})\b/gi },
+            { type: 'COMPENSATION', useCaptureGroup: true, regex: /\b(?:Salary|Compensation|Base\s+Pay|Bonus)\s*[:=-]?\s*(\$[0-9,]{4,15}(?:\.\d{2})?)/gi }
+        ],
+        devops: [
+            { type: 'DB_URI', regex: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp):\/\/[^\s"'<>]{8,256}/gi },
+            { type: 'WEBHOOK_SECRET', regex: /\b(?:whsec_[A-Za-z0-9+/=_-]{20,128}|https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+)\b/g }
+        ]
+    };
+
     // Guard against false-positive [NAME_N] tokenization on capitalized product, business, greeting, or geo words
-    var NON_PERSON_NAME_WORD_RE = /^(?:Wooden|Oak|Wine|Whiskey|Bourbon|Beer|Cider|Cedar|Pine|Maple|Birch|Steel|Metal|Plastic|Glass|Barrels?|Casks?|Kegs?|Vats?|Tubs?|Planters?|Tables?|Chairs?|Stools?|Cabinets?|Shelves|Saunas?|Hot|Cold|Custom|Order|Orders|Bulk|Wholesale|Retail|Price|Pricing|Quote|Quotes|Shipping|Delivery|Freight|Pickup|Store|Shop|Warehouse|Factory|Company|Corp|Corporation|Inc|Ltd|LLC|Group|Team|Department|Support|Service|Services|Sales|Billing|Account|Accounts|Invoice|Payment|Credit|Card|Cards|Visa|Mastercard|Amex|Bank|Transfer|Wire|Check|Cash|Number|Address|Street|Avenue|Road|Boulevard|Crescent|Drive|Lane|Court|Place|Square|Unit|Suite|Floor|Building|City|State|Province|Country|Postal|Code|Zip|Phone|Tel|Mobile|Email|Message|Subject|Comments?|Inquiry|Question|Request|Details|Information|Website|Online|Internet|Portal|System|Server|Cloud|Data|Privacy|Security|Policy|Terms|Conditions|Standard|Protocol|Certificate|Badge|Verified|Protected|Encrypted|Local|Browser|Client|Admin|Dashboard|Inbox|Lead|Contact|Form|Submit|Button|Please|Thank|Thanks|Hello|Hi|Dear|Greetings|Best|Kind|Warm|Regards|Sincerely|Truly|Yours|Cheers|Looking|Forward|Hearing|From|With|Without|About|For|Sale|Buy|Purchase|Rent|Lease|New|Used|Old|Vintage|Antique|Large|Small|Medium|Full|Half|Quarter|Gallon|Gallons|Liter|Liters|Litre|Litres|Inch|Inches|Foot|Feet|Meter|Meters|Kg|Lbs|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|January|February|March|April|May|June|July|August|September|October|November|December|Today|Tomorrow|Yesterday|Morning|Afternoon|Evening|Night|Week|Month|Year|North|South|East|West|Central|United|States|Kingdom|Canada|Post|Ontario|Toronto|Brampton|Mississauga|Vancouver|Montreal|Calgary|Ottawa|Israel|Aviv|Jerusalem|Haifa)$/i;
+    var NON_PERSON_NAME_WORD_RE = /^(?:Wooden|Oak|Wine|Whiskey|Bourbon|Beer|Cider|Cedar|Pine|Maple|Birch|Steel|Metal|Plastic|Glass|Barrels?|Casks?|Kegs?|Vats?|Tubs?|Planters?|Tables?|Chairs?|Stools?|Cabinets?|Shelves|Saunas?|Hot|Cold|Custom|Order|Orders|Bulk|Wholesale|Retail|Price|Pricing|Quote|Quotes|Shipping|Delivery|Freight|Pickup|Store|Shop|Warehouse|Factory|Company|Corp|Corporation|Inc|Ltd|LLC|Group|Team|Department|Support|Service|Services|Sales|Billing|Account|Accounts|Invoice|Payment|Credit|Card|Cards|Visa|Mastercard|Amex|Bank|Transfer|Wire|Check|Cash|Number|Address|Street|Avenue|Road|Boulevard|Crescent|Drive|Lane|Court|Place|Square|Unit|Suite|Floor|Building|City|State|Province|Country|Postal|Code|Zip|Phone|Tel|Mobile|Email|Message|Subject|Comments?|Inquiry|Question|Request|Details|Information|Website|Online|Internet|Portal|System|Server|Cloud|Data|Privacy|Security|Policy|Terms|Conditions|Standard|Protocol|Certificate|Badge|Verified|Protected|Encrypted|Local|Browser|Client|Admin|Dashboard|Inbox|Lead|Contact|Form|Submit|Button|Please|Thank|Thanks|Hello|Hi|Dear|Greetings|Best|Kind|Warm|Regards|Sincerely|Truly|Yours|Cheers|Looking|Forward|Hearing|From|With|Without|About|For|Sale|Buy|Purchase|Rent|Lease|New|Used|Old|Vintage|Antique|Large|Small|Medium|Full|Half|Quarter|Gallon|Gallons|Liter|Liters|Litre|Litres|Inch|Inches|Foot|Feet|Meter|Meters|Kg|Lbs|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|January|February|March|April|May|June|July|August|September|October|November|December|Today|Tomorrow|Yesterday|Morning|Afternoon|Evening|Night|Week|Month|Year|North|South|East|West|Central|United|States|Kingdom|Canada|Post|Ontario|Toronto|Brampton|Mississauga|Vancouver|Montreal|Calgary|Ottawa|Israel|Aviv|Jerusalem|Haifa|General|Technical|Project|Customer|Patient|Member|Manager|Director|Engineer|Developer|Consultant|Business|Organization|Problem|Issue|Error|Ticket|Demo|Trial|First|Last|Your|Our|Their|Good|Urgent|Help|Need|Want|Would|Could|Should|Matter|Docket|Bates|Exhibit|Clause|Section|Schedule|Case|Claim|Escrow|Parcel|Holder|Beneficiary|Payee|Remittance)$/i;
 
     function isLikelyFalsePositiveName(candidate) {
         if (!candidate) return true;
@@ -111,11 +185,14 @@
     function normalizeInputText(str) {
         if (!str || typeof str !== 'string') return str;
         return str
-            .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g, '')
+            .replace(/[\u200B-\u200D\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g, '')
             .replace(/[\uFF01-\uFF5E]/g, function(ch) {
                 return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0);
             });
     }
+
+    var PROTECTED_SURROGATE_SOURCE = '\\[[A-Z0-9_]+_\\d+\\]|email-\\d+@ztds-redacted\\.org|\\+1000555\\d{4,8}';
+    var PROTECTED_SURROGATE_RE = new RegExp('(' + PROTECTED_SURROGATE_SOURCE + ')', 'g');
 
     /**
      * Sanitizes input string in memory and builds deterministic tokenMap
@@ -126,22 +203,57 @@
         }
         var baseMap = (existingMap && typeof existingMap === 'object') ? existingMap : {};
 
-        // Delegate to full core engine if loaded on the page
+        // Delegate to full core engine if loaded on the page, preserving existing tokens & format surrogates
         if (window.PrivacyScrubberCore && typeof window.PrivacyScrubberCore.scrubText === 'function') {
             try {
-                var coreRes = window.PrivacyScrubberCore.scrubText(text, [], {}, profile || config.profile, baseMap, config.isPro);
-                if (coreRes && typeof coreRes.scrubbedText === 'string') {
-                    var coreMap = coreRes.tokenMap || {};
-                    var coreCount = typeof coreRes.count === 'number' ? coreRes.count : Object.keys(coreMap).length;
+                if (!/email-\d+@ztds-redacted\.org|\+1000555\d{4,8}/.test(text)) {
+                    var coreRes = window.PrivacyScrubberCore.scrubText(text, [], {}, profile || config.profile, baseMap, config.isPro);
+                    if (coreRes && typeof coreRes.scrubbedText === 'string') {
+                        var coreMap = coreRes.tokenMap || {};
+                        var coreCount = typeof coreRes.count === 'number' ? coreRes.count : Object.keys(coreMap).length;
+                        return {
+                            scrubbedText: coreRes.scrubbedText,
+                            tokenMap: coreMap,
+                            count: coreCount
+                        };
+                    }
+                } else {
+                    var segParts = text.split(PROTECTED_SURROGATE_RE);
+                    var segMap = Object.assign({}, baseMap);
+                    var segCount = 0;
+                    var segOut = [];
+                    for (var sp = 0; sp < segParts.length; sp++) {
+                        var part = segParts[sp];
+                        if (!part) continue;
+                        if (/^(?:\[[A-Z0-9_]+_\d+\]|email-\d+@ztds-redacted\.org|\+1000555\d{4,8})$/.test(part)) {
+                            segOut.push(part);
+                        } else {
+                            var subRes = window.PrivacyScrubberCore.scrubText(part, [], {}, profile || config.profile, segMap, config.isPro);
+                            if (subRes && typeof subRes.scrubbedText === 'string') {
+                                Object.assign(segMap, subRes.tokenMap || {});
+                                segCount += (typeof subRes.count === 'number' ? subRes.count : 0);
+                                segOut.push(subRes.scrubbedText);
+                            } else {
+                                segOut.push(part);
+                            }
+                        }
+                    }
                     return {
-                        scrubbedText: coreRes.scrubbedText,
-                        tokenMap: coreMap,
-                        count: coreCount
+                        scrubbedText: segOut.join(''),
+                        tokenMap: segMap,
+                        count: segCount
                     };
                 }
             } catch (e) {
+                if (e && (e.code === 'PROFILE_NOT_LICENSED' || /Free Tier limit exceeded|PROFILE_NOT_LICENSED/i.test(String(e.message || e)))) {
+                    throw e;
+                }
                 // fall back to local rules
             }
+        }
+
+        if (typeof config.charLimit === 'number' && config.charLimit > 0 && config.charLimit < 1000000 && text.length > config.charLimit) {
+            throw new Error('Free Tier limit exceeded (' + config.charLimit + ' chars max without Pro/Teams license).');
         }
 
         var scrubbed = normalizeInputText(text);
@@ -158,52 +270,88 @@
                     if (!counters[tType] || tIdx > counters[tType]) {
                         counters[tType] = tIdx;
                     }
+                } else {
+                    var emSur = existingTok.match(/^email-(\d+)@ztds-redacted\.org$/);
+                    if (emSur) {
+                        var eIdx = parseInt(emSur[1], 10);
+                        if (!counters.EMAIL || eIdx > counters.EMAIL) counters.EMAIL = eIdx;
+                    }
+                    var phSur = existingTok.match(/^\+1000555(\d{4,8})$/);
+                    if (phSur) {
+                        var pIdx = parseInt(phSur[1], 10);
+                        if (!counters.PHONE || pIdx > counters.PHONE) counters.PHONE = pIdx;
+                    }
                 }
             }
         }
 
-        // Replace any known [NAME_N] values already captured from dedicated Name fields
-        for (var knownTok in tokenMap) {
-            if (Object.prototype.hasOwnProperty.call(tokenMap, knownTok) && /^\[NAME_\d+\]$/.test(knownTok)) {
-                var knownVal = tokenMap[knownTok];
-                if (knownVal && typeof knownVal === 'string' && knownVal.length >= 2 && scrubbed.indexOf(knownVal) !== -1) {
-                    var knownRe = new RegExp('(\\[[A-Z0-9_]+_\\d+\\])|(' + escapeRegExpLiteral(knownVal) + ')', 'g');
-                    scrubbed = scrubbed.replace(knownRe, function(full, existingToken) {
-                        if (existingToken) return existingToken;
-                        totalCount++;
-                        return knownTok;
-                    });
-                }
+        // Replace any known [NAME_N] values already captured from dedicated Name fields (longest first)
+        var knownNameKeys = Object.keys(tokenMap).filter(function(k) {
+            return /^\[NAME_\d+\]$/.test(k) && typeof tokenMap[k] === 'string' && tokenMap[k].length >= 2;
+        }).sort(function(a, b) {
+            return tokenMap[b].length - tokenMap[a].length;
+        });
+        for (var ki = 0; ki < knownNameKeys.length; ki++) {
+            var knownTok = knownNameKeys[ki];
+            var knownVal = tokenMap[knownTok];
+            if (scrubbed.indexOf(knownVal) !== -1) {
+                var knownRe = new RegExp('(' + PROTECTED_SURROGATE_SOURCE + ')|(' + escapeRegExpLiteral(knownVal) + ')', 'g');
+                scrubbed = scrubbed.replace(knownRe, function(full, existingToken) {
+                    if (existingToken) return existingToken;
+                    totalCount++;
+                    return knownTok;
+                });
             }
         }
 
-        var rulesToRun = BASE_RULES.slice();
-        if (profile === 'Medical' || config.profile === 'Medical') {
-            rulesToRun = rulesToRun.concat(MEDICAL_RULES);
+        var rulesToRun = [];
+        if (config.isPro && Array.isArray(config.customTerms) && config.customTerms.length > 0) {
+            config.customTerms.forEach(function(term) {
+                var cleanTerm = String(term || '').trim();
+                if (cleanTerm.length >= 2) {
+                    rulesToRun.push({ type: 'CUSTOM', regex: new RegExp(escapeRegExpLiteral(cleanTerm), 'gi') });
+                }
+            });
         }
+        var profSlug = String(profile || config.profile || 'General').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (WP_SECTOR_PATTERNS[profSlug]) {
+            rulesToRun = rulesToRun.concat(WP_SECTOR_PATTERNS[profSlug]);
+        }
+        rulesToRun = rulesToRun.concat(BASE_RULES);
 
         rulesToRun.forEach(function(rule) {
             if (rule.type === 'EMAIL' && scrubbed.indexOf('@') === -1) return;
-            var protectedRegex = new RegExp('(\\[[A-Z0-9_]+_\\d+\\])|(?:' + rule.regex.source + ')', rule.regex.flags);
-            scrubbed = scrubbed.replace(protectedRegex, function(match, existingToken) {
+            var protectedRegex = new RegExp('(' + PROTECTED_SURROGATE_SOURCE + ')|(?:' + rule.regex.source + ')', rule.regex.flags);
+            scrubbed = scrubbed.replace(protectedRegex, function(match, existingToken, cap1) {
                 if (existingToken) return existingToken;
-                var cleanMatch = match.trim();
+                var hasCap = Boolean(rule.useCaptureGroup && typeof cap1 === 'string' && cap1.length > 0);
+                var targetRaw = hasCap ? cap1 : match;
+                var cleanMatch = targetRaw.trim();
                 if (!cleanMatch || cleanMatch.length < 3) return match;
                 if (rule.type === 'NAME' && isLikelyFalsePositiveName(cleanMatch)) return match;
+                if (typeof rule.validate === 'function' && !rule.validate(cleanMatch, match)) return match;
 
-                // Check existing mapping
+                var replacementToken = '';
                 for (var t in tokenMap) {
                     if (Object.prototype.hasOwnProperty.call(tokenMap, t) && tokenMap[t] === cleanMatch) {
-                        totalCount++;
-                        return t;
+                        replacementToken = t;
+                        break;
                     }
                 }
-
-                counters[rule.type] = (counters[rule.type] || 0) + 1;
-                var token = '[' + rule.type + '_' + counters[rule.type] + ']';
-                tokenMap[token] = cleanMatch;
+                if (!replacementToken) {
+                    counters[rule.type] = (counters[rule.type] || 0) + 1;
+                    replacementToken = '[' + rule.type + '_' + counters[rule.type] + ']';
+                    tokenMap[replacementToken] = cleanMatch;
+                }
                 totalCount++;
-                return token;
+
+                if (hasCap) {
+                    var capIdx = match.indexOf(cap1);
+                    if (capIdx !== -1) {
+                        return match.slice(0, capIdx) + replacementToken + match.slice(capIdx + cap1.length);
+                    }
+                }
+                return replacementToken;
             });
         });
 
@@ -373,7 +521,7 @@
             if (wrap) {
                 var prev = wrap.previousElementSibling;
                 var labelText = (wrap.textContent || '') + ' ' + (prev ? (prev.textContent || '') : '');
-                if (/(?:^|\s)(?:your\s+)?(?:full\s+|first\s+|last\s+)?name\s*\*?\s*:?(?:\s|$)|(?:^|\s)(?:имя|фио|שם(?:\s+מלא)?)\s*\*?\s*:?(?:\s|$)/i.test(labelText.slice(0, 120))) {
+                if (/(?:^|\s)(?:your\s+)?(?:full\s+|first\s+|last\s+)?name\s*\*?\s*:?(?:\s|$)|(?:^|\s)(?:\u0438\u043c\u044f|\u0444\u0438\u043e|\u05e9\u05dd(?:\s+\u05de\u05dc\u05d0)?)\s*\*?\s*:?(?:\s|$)/i.test(labelText.slice(0, 120))) {
                     return true;
                 }
             }
@@ -406,22 +554,25 @@
      * stores zero raw PII.
      */
     function computeOutboundFieldValue(field, rawValue, fullScrubbed, tokenMap) {
-        var fpScrubbed = applyFormatPreservingFieldTokens(field, fullScrubbed, tokenMap);
         var mode = String(config.routingMode || 'smart_crm').toLowerCase();
         if (mode === 'strict' || mode === 'strict_zero_egress') {
-            return fpScrubbed;
+            return applyFormatPreservingFieldTokens(field, fullScrubbed, tokenMap);
         }
         // Smart CRM mode:
-        // Only mask high-risk unintentional PII/Secrets in the live outbound field value,
+        // Mask all non-contact PII/Secrets/Vertical tokens in the live outbound field value (longest first),
         // preserving Name, Email, and Phone for CRM & Gmail Reply-To while sealing all tokens for MySQL scrubbing.
-        var highRiskTypes = /^(?:\[(?:CREDIT_CARD|SSN|ID|BANK_ACCOUNT|CRYPTO_WALLET|SECRET|HEALTH_MRN|DIAGNOSIS)_\d+\])$/;
+        var contactOnlyTypes = /^\[(?:NAME|EMAIL|PHONE)_\d+\]$/;
         var smartText = rawValue;
-        for (var tok in tokenMap) {
-            if (Object.prototype.hasOwnProperty.call(tokenMap, tok) && highRiskTypes.test(tok)) {
-                var rawEntity = tokenMap[tok];
-                if (rawEntity && smartText.indexOf(rawEntity) !== -1) {
-                    smartText = smartText.split(rawEntity).join(tok);
-                }
+        var highRiskKeys = Object.keys(tokenMap).filter(function(tok) {
+            return !contactOnlyTypes.test(tok) && typeof tokenMap[tok] === 'string' && tokenMap[tok].length > 0;
+        }).sort(function(a, b) {
+            return tokenMap[b].length - tokenMap[a].length;
+        });
+        for (var hi = 0; hi < highRiskKeys.length; hi++) {
+            var tok = highRiskKeys[hi];
+            var rawEntity = tokenMap[tok];
+            if (smartText.indexOf(rawEntity) !== -1) {
+                smartText = smartText.split(rawEntity).join(tok);
             }
         }
         return smartText;
@@ -432,6 +583,27 @@
      */
     function isFormEligible(form) {
         if (!form || form.nodeType !== 1) return false;
+
+        // Honor explicit form-level and container-level opt-out attributes
+        if (form.getAttribute && (form.getAttribute('data-ztds') === 'false' || form.hasAttribute('data-no-ztds'))) {
+            return false;
+        }
+        if (form.closest && form.closest('[data-ztds="false"], [data-no-ztds]')) {
+            return false;
+        }
+
+        // Honor visitor opt-out checkbox if present and checked
+        if (form.querySelector) {
+            var optOutCheckbox = form.querySelector('input[type="checkbox"][data-ztds-optout], input[type="checkbox"][name="_ztds_opt_out"], input[type="checkbox"][name="ztds_opt_out"], input.ztds-opt-out-checkbox');
+            if (optOutCheckbox && optOutCheckbox.checked) {
+                return false;
+            }
+        }
+
+        // WooCommerce checkout: only eligible if order_comments notes textarea is present (billing/shipping fields stay untouched)
+        if (form.matches && form.matches('form.woocommerce-checkout')) {
+            return !!(form.querySelector && form.querySelector('#order_comments, textarea[name="order_comments"]'));
+        }
 
         // Check exclusions
         for (var i = 0; i < config.excludeSelectors.length; i++) {
@@ -449,6 +621,81 @@
         return !!hasTextInputs;
     }
 
+    function isWooCheckoutSkippedField(form, field) {
+        if (!form || !form.matches || !form.matches('form.woocommerce-checkout')) return false;
+        if (!field) return true;
+        return !(field.id === 'order_comments' || field.name === 'order_comments');
+    }
+
+    function scrubFieldValueUnified(field, rawValue, tokenMap) {
+        var trimmedVal = rawValue ? rawValue.trim() : '';
+        if (!trimmedVal || trimmedVal.length < 2) return null;
+        if (/^(?:\[[A-Z0-9_]+_\d+\]|email-\d+@ztds-redacted\.org|\+1000555\d{4,8})$/.test(trimmedVal)) {
+            return null;
+        }
+        var result;
+        if (!config.isPro && typeof config.charLimit === 'number' && config.charLimit > 0 && config.charLimit < 1000000 && rawValue.length > config.charLimit) {
+            var headSlice = rawValue.slice(0, config.charLimit);
+            var tailSlice = rawValue.slice(config.charLimit);
+            var headRes = scrubTextLocal(headSlice, config.profile, tokenMap);
+            result = {
+                scrubbedText: headRes.scrubbedText + tailSlice,
+                tokenMap: headRes.tokenMap,
+                count: headRes.count
+            };
+        } else {
+            result = scrubTextLocal(rawValue, config.profile, tokenMap);
+        }
+        if (result.count === 0 && isDedicatedNameField(field) && trimmedVal.length <= 80 && !/[@0-9]/.test(trimmedVal)) {
+            var existingNameToken = '';
+            for (var tk in tokenMap) {
+                if (Object.prototype.hasOwnProperty.call(tokenMap, tk) && tokenMap[tk] === trimmedVal) {
+                    existingNameToken = tk;
+                    break;
+                }
+            }
+            if (!existingNameToken) {
+                var maxNameIdx = 0;
+                for (var nk in tokenMap) {
+                    var nm = nk.match(/^\[NAME_(\d+)\]$/);
+                    if (nm && parseInt(nm[1], 10) > maxNameIdx) {
+                        maxNameIdx = parseInt(nm[1], 10);
+                    }
+                }
+                existingNameToken = '[NAME_' + (maxNameIdx + 1) + ']';
+                result.tokenMap[existingNameToken] = trimmedVal;
+            }
+            result.scrubbedText = existingNameToken;
+            result.count = 1;
+        }
+        return result;
+    }
+
+    function findFormFieldByName(form, name) {
+        if (!form || !name) return null;
+        var els = form.elements;
+        if (els && typeof els.length === 'number') {
+            for (var i = 0; i < els.length; i++) {
+                if (els[i] && els[i].name === name) return els[i];
+            }
+        }
+        return null;
+    }
+
+    function clearFormVolatileState(form) {
+        if (!form) return;
+        delete form.__ztds_session_map__;
+        var fields = form.querySelectorAll(FIELD_SELECTOR);
+        fields.forEach(function(field) {
+            delete field.__ztds_raw_val__;
+        });
+        var payloadInput = form.querySelector('input[name="_ztds_vault_payload"]');
+        if (payloadInput && payloadInput.parentNode) {
+            payloadInput.value = '';
+            payloadInput.parentNode.removeChild(payloadInput);
+        }
+    }
+
     /**
      * Intercepts and sanitizes a form instance.
      */
@@ -464,38 +711,16 @@
             var fields = form.querySelectorAll(FIELD_SELECTOR);
             
             fields.forEach(function(field) {
-                // Ignore hidden fields or passwords
+                // Ignore hidden fields, passwords, or non-notes WooCommerce checkout billing inputs
                 if (field.type === 'hidden' || field.type === 'password') return;
                 if (field.name === '_ztds_vault_payload') return;
+                if (isWooCheckoutSkippedField(form, field)) return;
 
-                var isEditable = field.isContentEditable && field.value === undefined;
-                var rawValue = isEditable ? field.textContent : field.value;
-                var trimmedVal = rawValue ? rawValue.trim() : '';
-                if (trimmedVal && trimmedVal.length >= 2) {
-                    var result = scrubTextLocal(rawValue, config.profile, mergedTokenMap);
-                    if (result.count === 0 && isDedicatedNameField(field) && trimmedVal.length <= 80 && !/[@0-9]/.test(trimmedVal) && !/^\[[A-Z0-9_]+_\d+\]$/.test(trimmedVal)) {
-                        var existingNameToken = '';
-                        for (var tk in mergedTokenMap) {
-                            if (Object.prototype.hasOwnProperty.call(mergedTokenMap, tk) && mergedTokenMap[tk] === trimmedVal) {
-                                existingNameToken = tk;
-                                break;
-                            }
-                        }
-                        if (!existingNameToken) {
-                            var maxNameIdx = 0;
-                            for (var nk in mergedTokenMap) {
-                                var nm = nk.match(/^\[NAME_(\d+)\]$/);
-                                if (nm && parseInt(nm[1], 10) > maxNameIdx) {
-                                    maxNameIdx = parseInt(nm[1], 10);
-                                }
-                            }
-                            existingNameToken = '[NAME_' + (maxNameIdx + 1) + ']';
-                            result.tokenMap[existingNameToken] = trimmedVal;
-                        }
-                        result.scrubbedText = existingNameToken;
-                        result.count = 1;
-                    }
-                    if (result.count > 0) {
+                try {
+                    var isEditable = field.isContentEditable && field.value === undefined;
+                    var rawValue = isEditable ? field.textContent : field.value;
+                    var result = scrubFieldValueUnified(field, rawValue, mergedTokenMap);
+                    if (result && result.count > 0) {
                         field.__ztds_raw_val__ = rawValue;
                         Object.assign(mergedTokenMap, result.tokenMap);
                         var formattedVal = computeOutboundFieldValue(field, rawValue, result.scrubbedText, mergedTokenMap);
@@ -506,13 +731,13 @@
                         }
                         scrubCount += result.count;
                     }
-                }
+                } catch (_) {}
             });
 
             form.__ztds_session_map__ = mergedTokenMap;
 
-            // Store encrypted tokenMap in hidden payload input
-            if (Object.keys(mergedTokenMap).length > 0 && scrubCount > 0) {
+            // Store encrypted tokenMap in hidden payload input whenever any token exists
+            if (Object.keys(mergedTokenMap).length > 0) {
                 var encryptedPayload = await encryptTokenMap(mergedTokenMap, config.sitePublicKey);
                 
                 var payloadInput = form.querySelector('input[name="_ztds_vault_payload"]');
@@ -558,11 +783,12 @@
                 
                 fields.forEach(function(field) {
                     if (field.type === 'hidden' || field.type === 'password' || field.name === '_ztds_vault_payload') return;
-                    var isEditable = field.isContentEditable && field.value === undefined;
-                    var val = isEditable ? field.textContent : field.value;
-                    if (val && val.length > 2) {
-                        var res = scrubTextLocal(val, config.profile, syncMap);
-                        if (res.count > 0) {
+                    if (isWooCheckoutSkippedField(form, field)) return;
+                    try {
+                        var isEditable = field.isContentEditable && field.value === undefined;
+                        var val = isEditable ? field.textContent : field.value;
+                        var res = scrubFieldValueUnified(field, val, syncMap);
+                        if (res && res.count > 0) {
                             field.__ztds_raw_val__ = val;
                             Object.assign(syncMap, res.tokenMap);
                             var formattedSyncVal = computeOutboundFieldValue(field, val, res.scrubbedText, syncMap);
@@ -573,12 +799,12 @@
                             }
                             count += res.count;
                         }
-                    }
+                    } catch (_) {}
                 });
 
                 form.__ztds_session_map__ = syncMap;
 
-                if (Object.keys(syncMap).length > 0 && count > 0) {
+                if (Object.keys(syncMap).length > 0) {
                     var payloadInput = form.querySelector('input[name="_ztds_vault_payload"]');
                     if (!payloadInput) {
                         payloadInput = document.createElement('input');
@@ -601,7 +827,6 @@
                 }
             } catch (err) {
                 // Fail-Open invariant: never block raw submission if an error occurs
-                console.warn('[ZTDS Guard] Fail-open bypass triggered:', err);
             }
         }
     }, true); // true = Capture phase (runs before form plugins can stopPropagation)
@@ -622,18 +847,20 @@
                         existingVaultInput = input;
                         return;
                     }
-                    if (input.value && typeof input.value === 'string' && input.value.length > 2) {
-                        var res = scrubTextLocal(input.value, config.profile, tokenMap);
-                        if (res.count > 0) {
-                            Object.assign(tokenMap, res.tokenMap);
-                            var domField = cf7Form ? cf7Form.querySelector('[name="' + input.name + '"]') : { name: input.name, type: '' };
-                            input.value = computeOutboundFieldValue(domField || { name: input.name, type: '' }, input.value, res.scrubbedText, tokenMap);
-                            cf7ScrubCount += res.count;
-                        }
+                    if (input.value && typeof input.value === 'string') {
+                        try {
+                            var domField = findFormFieldByName(cf7Form, input.name) || { name: input.name, type: '' };
+                            var res = scrubFieldValueUnified(domField, input.value, tokenMap);
+                            if (res && res.count > 0) {
+                                Object.assign(tokenMap, res.tokenMap);
+                                input.value = computeOutboundFieldValue(domField, input.value, res.scrubbedText, tokenMap);
+                                cf7ScrubCount += res.count;
+                            }
+                        } catch (_) {}
                     }
                 });
                 if (cf7Form) cf7Form.__ztds_session_map__ = tokenMap;
-                if (Object.keys(tokenMap).length > 0 && (cf7ScrubCount > 0 || !existingVaultInput)) {
+                if (Object.keys(tokenMap).length > 0) {
                     var cf7Payload = sealSyncPayload(tokenMap, config.sitePublicKey);
                     if (existingVaultInput) {
                         existingVaultInput.value = cf7Payload;
@@ -645,18 +872,21 @@
                     }
                 }
             } catch (err) {
-                console.warn('[ZTDS Guard CF7] Pass-through fallback');
+                // Fail-Open invariant: pass-through fallback
             }
         }
     }, true);
 
     /**
      * Restore original field values if Contact Form 7 validation fails so the visitor can edit cleanly,
-     * and zeroize in-memory maps upon successful submission.
+     * and zeroize in-memory maps upon successful submission or form reset.
      */
     function restoreRawFormFields(e) {
-        var container = e.target;
-        var form = container && container.tagName === 'FORM' ? container : (container && container.querySelector ? container.querySelector('form') : null);
+        var container = e && e.target ? e.target : e;
+        var form = container && container.tagName === 'FORM'
+            ? container
+            : ((container && container.closest ? container.closest('form') : null) ||
+               (container && container.querySelector ? container.querySelector('form') : null));
         if (!form) return;
         var fields = form.querySelectorAll(FIELD_SELECTOR);
         fields.forEach(function(field) {
@@ -666,21 +896,50 @@
                 } else {
                     field.value = field.__ztds_raw_val__;
                 }
+                delete field.__ztds_raw_val__;
             }
         });
+        clearFormVolatileState(form);
     }
-    ['wpcf7invalid', 'wpcf7spam', 'wpcf7mailfailed'].forEach(function(evtName) {
+    [
+        'wpcf7invalid',
+        'wpcf7spam',
+        'wpcf7mailfailed',
+        'wpformsAjaxSubmitFailed',
+        'wpformsAjaxSubmitError',
+        'elementor_error',
+        'submit_error',
+        'gform_validation_error'
+    ].forEach(function(evtName) {
         document.addEventListener(evtName, restoreRawFormFields, false);
     });
+    document.addEventListener('gform_post_render', function(e) {
+        var target = e && e.target ? e.target : document;
+        var errForm = target.querySelector ? target.querySelector('.gform_validation_error form, form:has(.gfield_error)') : null;
+        if (errForm) restoreRawFormFields(errForm);
+    }, false);
+    if (window.jQuery && typeof window.jQuery === 'function') {
+        try {
+            window.jQuery(document).on('wpformsAjaxSubmitFailed wpformsAjaxSubmitError elementor_error error', 'form, .wpforms-form, .elementor-form, .gform_wrapper form', function(ev) {
+                restoreRawFormFields(ev.currentTarget || ev.target);
+            });
+            window.jQuery(document).on('gform_post_render', function(_ev, formId) {
+                var gf = document.getElementById('gform_' + formId);
+                if (gf && (gf.querySelector('.gfield_error') || (gf.closest && gf.closest('.gform_validation_error')))) {
+                    restoreRawFormFields(gf);
+                }
+            });
+        } catch (_) {}
+    }
     document.addEventListener('wpcf7mailsent', function(e) {
         var container = e.target;
         var form = container && container.tagName === 'FORM' ? container : (container && container.querySelector ? container.querySelector('form') : null);
-        if (!form) return;
-        delete form.__ztds_session_map__;
-        var fields = form.querySelectorAll(FIELD_SELECTOR);
-        fields.forEach(function(field) {
-            delete field.__ztds_raw_val__;
-        });
+        clearFormVolatileState(form);
+    }, false);
+    document.addEventListener('reset', function(e) {
+        if (e.target && e.target.tagName === 'FORM') {
+            clearFormVolatileState(e.target);
+        }
     }, false);
 
     /**
@@ -712,17 +971,21 @@
             var hasLinks = config.badgeLinks !== false;
             var logoBox = '<div aria-hidden="true" style="display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;background:#020617;border:1px solid #1e293b;box-shadow:0 2px 4px rgba(2,6,23,0.18);flex-shrink:0;">' + ztdsLogoSvg + '</div>';
 
+            var isStrictMode = String(config.routingMode || 'smart_crm').toLowerCase() === 'strict' || String(config.routingMode || '').toLowerCase() === 'strict_zero_egress';
+            var modeCopy = isStrictMode
+                ? 'Your name, email, phone &amp; sensitive details are masked in your browser before sending &mdash; zero data leaks.'
+                : 'Sensitive IDs, payment cards &amp; secrets in your message are masked in your browser before sending (contact fields kept for reply; scrubbed at rest).';
             var psCredit = hasLinks
-                ? 'Your name, email &amp; phone are masked in your browser before sending &mdash; zero data leaks. Powered by <a href="' + psHref + '" target="_blank" rel="noopener noreferrer" style="color:#0369a1;font-weight:600;text-decoration:underline;text-underline-offset:2px;">PrivacyScrubber</a>'
-                : 'Your name, email &amp; phone are masked in your browser before sending &mdash; zero data leaks. Powered by <strong>PrivacyScrubber</strong>';
+                ? modeCopy + ' Powered by <a href="' + psHref + '" target="_blank" rel="noopener noreferrer" style="color:#0369a1;font-weight:600;text-decoration:underline;text-underline-offset:2px;">PrivacyScrubber</a>'
+                : modeCopy + ' Powered by <strong>PrivacyScrubber</strong>';
 
             var pillsHtml = '';
             if (hasLinks) {
                 var certShieldSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#059669" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="width:13px !important;height:13px !important;display:block !important;flex-shrink:0;"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" style="fill:rgba(16,185,129,0.15) !important;stroke:#059669 !important;stroke-width:2.3px !important;"/><path d="m9 12 2 2 4-4" style="fill:none !important;stroke:#059669 !important;stroke-width:2.5px !important;"/></svg>';
                 var miniZtdsSvg = '<svg width="13" height="13" viewBox="1.2 2.2 29.6 27.6" fill="none" aria-hidden="true" style="width:13px !important;height:13px !important;display:block !important;flex-shrink:0;"><rect x="1.2" y="2.2" width="29.6" height="27.6" rx="6.5" fill="#020617" style="fill:#020617 !important;stroke:none !important;"/><path d="M16 5.5L23.5 16L16 26.5L8.5 16Z" fill="#10b981" style="fill:#10b981 !important;stroke:none !important;"/><circle cx="16" cy="16" r="2.8" fill="#38bdf8" style="fill:#38bdf8 !important;stroke:none !important;"/></svg>';
-                pillsHtml = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid #e2e8f0;width:100%;">'
-                    + '<a class="ztds-pill-cert" href="' + verifyHref + '" target="_blank" rel="noopener noreferrer" aria-label="Verify ZTDS security certificate' + domainLabel + ' (opens in new tab)" style="display:inline-flex;flex:1 1 auto;min-height:32px;box-sizing:border-box;align-items:center;justify-content:center;gap:5px;padding:6px 10px;border-radius:6px;background:#f0fdf4;border:1px solid #86efac;color:#065f46;font-size:11px;font-weight:600;line-height:1.2;text-decoration:none;white-space:nowrap;">' + certShieldSvg + '<span>Verified Certificate' + domainLabel + '</span><span aria-hidden="true">&nearr;</span></a>'
-                    + '<a class="ztds-pill-reg" href="' + regHref + '" target="_blank" rel="noopener noreferrer" aria-label="Open ZTDS Official Verified Registry (opens in new tab)" style="display:inline-flex;flex:1 1 auto;min-height:32px;box-sizing:border-box;align-items:center;justify-content:center;gap:5px;padding:6px 10px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;color:#334155;font-size:11px;font-weight:600;line-height:1.2;text-decoration:none;white-space:nowrap;">' + miniZtdsSvg + '<span>ZTDS™ Registry</span><span aria-hidden="true">&nearr;</span></a>'
+                pillsHtml = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:8px;border-top:1px solid #e2e8f0;width:100%;box-sizing:border-box;">'
+                    + '<a class="ztds-pill-cert" href="' + verifyHref + '" target="_blank" rel="noopener noreferrer" aria-label="Verify ZTDS security certificate' + domainLabel + ' (opens in new tab)" style="display:inline-flex;flex:1 1 180px;max-width:100%;min-height:44px;box-sizing:border-box;align-items:center;justify-content:center;gap:5px;padding:8px 10px;border-radius:6px;background:#f0fdf4;border:1px solid #86efac;color:#065f46;font-size:11px;font-weight:600;line-height:1.25;text-decoration:none;white-space:normal;overflow-wrap:anywhere;text-align:center;">' + certShieldSvg + '<span>Verified Certificate' + domainLabel + '</span><span aria-hidden="true">&nearr;</span></a>'
+                    + '<a class="ztds-pill-reg" href="' + regHref + '" target="_blank" rel="noopener noreferrer" aria-label="Open ZTDS Official Verified Registry (opens in new tab)" style="display:inline-flex;flex:1 1 140px;max-width:100%;min-height:44px;box-sizing:border-box;align-items:center;justify-content:center;gap:5px;padding:8px 10px;border-radius:6px;background:#f8fafc;border:1px solid #cbd5e1;color:#334155;font-size:11px;font-weight:600;line-height:1.25;text-decoration:none;white-space:normal;overflow-wrap:anywhere;text-align:center;">' + miniZtdsSvg + '<span>ZTDS™ Registry</span><span aria-hidden="true">&nearr;</span></a>'
                     + '</div>';
             }
 
@@ -756,10 +1019,31 @@
         injectTrustBadges();
     }
 
-    // Observer for late-injected dynamic forms (Elementor popups, AJAX modals)
-    if (window.MutationObserver) {
-        var observer = new MutationObserver(function() {
-            injectTrustBadges();
+    // Observer for late-injected dynamic forms (Elementor popups, AJAX modals), ignoring self-injected badges and debounced via timer
+    if (window.MutationObserver && config.showBadge) {
+        var badgeTimer = null;
+        var observer = new MutationObserver(function(mutations) {
+            var hasRelevantForm = false;
+            for (var mi = 0; mi < mutations.length && !hasRelevantForm; mi++) {
+                var added = mutations[mi].addedNodes;
+                if (!added || !added.length) continue;
+                for (var ni = 0; ni < added.length; ni++) {
+                    var node = added[ni];
+                    if (!node || node.nodeType !== 1) continue;
+                    var cls = String(node.className || '');
+                    if (cls.indexOf('ztds-trust-badge') !== -1 || cls.indexOf('ztds-vault-payload') !== -1) continue;
+                    if (node.closest && node.closest('.ztds-trust-badge')) continue;
+                    if (node.tagName === 'FORM' || (node.querySelector && node.querySelector('form'))) {
+                        hasRelevantForm = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasRelevantForm || badgeTimer) return;
+            badgeTimer = setTimeout(function() {
+                badgeTimer = null;
+                injectTrustBadges();
+            }, 60);
         });
         observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
     }
@@ -767,9 +1051,13 @@
     // Public API
     window.ZTDSGuard = {
         scrubText: scrubTextLocal,
-        sanitizeForm: sanitizeForm,
+        sanitizeForm: function(form) {
+            return Promise.resolve().then(function() {
+                return sanitizeForm(form);
+            }).catch(function() {});
+        },
         encryptTokenMap: encryptTokenMap,
-        version: '2.5.0'
+        version: '2.5.5'
     };
 
 })(window, document);
