@@ -4,7 +4,7 @@
  * Runs exclusively in the authorized administrator's browser RAM.
  * Decrypts Dual-Envelope token maps using local keys.
  * 
- * @version 2.5.5
+ * @version 2.5.6
  * @license GPL-2.0+ / Commercial
  */
 
@@ -46,13 +46,50 @@
         return decodeURIComponent(escape(binary));
     }
 
+    function base64UrlToUint8Array(b64u) {
+        var b64 = String(b64u || '').replace(/-/g, '+').replace(/_/g, '/');
+        while (b64.length % 4 !== 0) {
+            b64 += '=';
+        }
+        var binary = atob(b64);
+        var bytes = new Uint8Array(binary.length);
+        for (var i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+    }
+
     /**
      * Decrypts encrypted tokenMap payload
      */
     async function decryptPayload(payload, adminKey) {
         if (!payload || typeof payload !== 'string') return null;
 
-        // Server-rewrapped Admin Vault Envelope (ztds_v2_adm:<iv>:<hmac>:<b64>)
+        // Server-rewrapped AES-256-GCM Admin Vault Envelope (ztds_v3_gcm:<iv_b64u>:<ct_plus_tag_b64u>)
+        if (payload.startsWith('ztds_v3_gcm:')) {
+            try {
+                var v3Parts = payload.slice('ztds_v3_gcm:'.length).split(':');
+                if (v3Parts.length < 2) return null;
+                var v3Secret = String(adminKey || adminConfig.adminVaultSecret || '');
+                if (!v3Secret) return null;
+                var v3Iv = base64UrlToUint8Array(v3Parts[0]);
+                var v3Ct = base64UrlToUint8Array(v3Parts[1]);
+                if (v3Iv.length !== 12 || v3Ct.length < 16) return null;
+                var subtle = window.crypto && window.crypto.subtle;
+                if (!subtle) return null;
+                var secretDigest = await subtle.digest('SHA-256', new TextEncoder().encode(v3Secret));
+                var v3Key = await subtle.importKey('raw', secretDigest, { name: 'AES-GCM' }, false, ['decrypt']);
+                var v3Plain = await subtle.decrypt({ name: 'AES-GCM', iv: v3Iv }, v3Key, v3Ct);
+                var v3Json = new TextDecoder('utf-8').decode(v3Plain);
+                var parsedV3 = JSON.parse(v3Json, function(k, v) { return (k === '__proto__' || k === 'constructor' || k === 'prototype') ? undefined : v; });
+                return (parsedV3 && typeof parsedV3 === 'object' && !Array.isArray(parsedV3)) ? parsedV3 : null;
+            } catch (e) {
+                console.error('[ZTDS Admin] AES-GCM admin vault decode failed', e);
+                return null;
+            }
+        }
+
+        // Legacy Server-rewrapped Admin Vault Envelope (ztds_v2_adm:<iv>:<hmac>:<b64>)
         if (payload.startsWith('ztds_v2_adm:')) {
             try {
                 var admParts = payload.slice('ztds_v2_adm:'.length).split(':');
@@ -167,7 +204,7 @@
         if (!element || !tokenMap || typeof tokenMap !== 'object') return;
 
         var validTokens = Object.keys(tokenMap).filter(function(k) {
-            return (/^\[[A-Z0-9_]{2,32}_\d+\]$/.test(k) || /^email-\d+@ztds-redacted\.org$/i.test(k) || /^\+1000555\d{4}$/.test(k)) && typeof tokenMap[k] === 'string';
+            return (/^\[[A-Z0-9_]{2,32}_\d+\]$/.test(k) || /^email-\d+@ztds-redacted\.org$/i.test(k) || /^\+1000555\d{4,8}$/.test(k)) && typeof tokenMap[k] === 'string';
         }).sort(function(a, b) {
             return b.length - a.length;
         });
@@ -255,7 +292,7 @@
      * Scans admin page for entries containing ZTDS tokens and adds Reveal controls
      */
     function scanAndEnhanceEntries() {
-        var tokenRegex = /(?:\[[A-Z][A-Z0-9_]{1,31}_\d+\]|email-\d+@ztds-redacted\.org|\+1000555\d{4})/i;
+        var tokenRegex = /(?:\[[A-Z][A-Z0-9_]{1,31}_\d+\]|email-\d+@ztds-redacted\.org|\+1000555\d{4,8})/i;
 
         // Look for entries in common form tables
         var candidates = document.querySelectorAll('.wp-list-table td:not(.ztds-action-cell), .wpforms-entry-field-value, .flamingo-message-content, .elementor-submission-fields');
@@ -278,7 +315,7 @@
                     }
                 }
                 if (!rawPayload && !isMultiRowTable && document.body) {
-                    var bodyMatch = document.body.textContent.match(/(?:ztds_v2_adm:[0-9a-zA-Z]+:[0-9a-fA-F]+:[A-Za-z0-9+/=]+|ztds_v1_(?:gcm|kxor|sync|cf7|b64|plain):[A-Za-z0-9+/:=]+)/);
+                    var bodyMatch = document.body.textContent.match(/(?:ztds_v3_gcm:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+|ztds_v2_adm:[0-9a-zA-Z]+:[0-9a-fA-F]+:[A-Za-z0-9+/=]+|ztds_v1_(?:gcm|kxor|sync|cf7|b64|plain):[A-Za-z0-9+/:=]+)/);
                     if (bodyMatch) {
                         rawPayload = bodyMatch[0];
                     }
@@ -319,12 +356,13 @@
                     if (tokenMap && Object.keys(tokenMap).length > 0) {
                         applyTokenMapToElement(el, tokenMap);
                         btn.dataset.ztdsState = 'revealed';
-                        btn.textContent = 'Re-Mask Tokens';
+                        btn.textContent = 'Hide Details Again';
                         btn.style.color = '#0369a1';
                         btn.style.borderColor = '#7dd3fc';
                         btn.style.background = '#f0f9ff';
                     } else {
-                        btn.textContent = 'Key Mismatch';
+                        btn.textContent = 'Unlock Failed';
+                        btn.title = 'Could not unlock with this site vault key. Open the 1-Tap Staff Card or verify the submission came from this site.';
                         btn.style.color = '#b91c1c';
                     }
                 });
@@ -349,8 +387,8 @@
         if (revealAllBtn && !revealAllBtn.dataset.ztdsBound) {
             revealAllBtn.dataset.ztdsBound = 'true';
             revealAllBtn.addEventListener('click', function() {
-                var btns = document.querySelectorAll('#ztds-encrypted-inbox .ztds-reveal-btn');
-                var allRevealed = Array.from(btns).every(function(b) { return b.dataset.ztdsState === 'revealed'; });
+                var btns = Array.from(document.querySelectorAll('#ztds-encrypted-inbox .ztds-reveal-btn'));
+                var allRevealed = btns.length > 0 && btns.every(function(b) { return b.dataset.ztdsState === 'revealed'; });
                 btns.forEach(function(b) {
                     if (!b.disabled) {
                         if (allRevealed && b.dataset.ztdsState === 'revealed') {
@@ -360,7 +398,10 @@
                         }
                     }
                 });
-                revealAllBtn.textContent = allRevealed ? 'Reveal All in Browser RAM' : 'Re-Mask All Entries';
+                setTimeout(function() {
+                    var nowAllRevealed = btns.length > 0 && btns.every(function(b) { return b.dataset.ztdsState === 'revealed'; });
+                    revealAllBtn.textContent = nowAllRevealed ? 'Hide All Again' : 'Reveal All on Screen';
+                }, 120);
             });
         }
 
@@ -384,21 +425,21 @@
                 var copyBtn = document.getElementById('ztds_manual_copy_btn');
                 if (!el || !out) return;
                 var txt = el.value || '';
-                var m = txt.match(/(?:ztds_v2_adm:[0-9a-zA-Z]+:[0-9a-fA-F]+:[A-Za-z0-9+/=]+|ztds_v1_(?:gcm|kxor|sync|cf7|b64|plain):[A-Za-z0-9+/:=]+)/);
+                var m = txt.match(/(?:ztds_v3_gcm:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+|ztds_v2_adm:[0-9a-zA-Z]+:[0-9a-fA-F]+:[A-Za-z0-9+/=]+|ztds_v1_(?:gcm|kxor|sync|cf7|b64|plain):[A-Za-z0-9+/:=]+)/);
                 if (!m) {
                     out.style.display = 'block';
                     out.style.borderColor = '#ef4444';
-                    out.textContent = 'No ZTDS vault payload found in pasted text. Click "Load Sample Encrypted Email" above to test.';
+                    out.textContent = 'No encrypted vault block found in pasted text. Click "Load Sample Encrypted Email" above to test.';
                     return;
                 }
                 var map = await decryptPayload(m[0]);
                 if (!map) {
                     out.style.display = 'block';
                     out.style.borderColor = '#ef4444';
-                    out.textContent = 'Could not decrypt payload with this site\'s Admin Vault Secret.';
+                    out.textContent = 'Could not unlock this entry. Confirm you pasted the full Vault Payload from an email generated by this WordPress site.';
                     return;
                 }
-                var res = txt.replace(/\n*---\n\[PrivacyScrubber ZTDS Guard[\s\S]*$/, '').replace(/Vault Payload:\s*\S+/g, '').trim();
+                var res = txt.replace(/\n*---\n\[PrivacyScrubber ZTDS(?:™)? Guard[\s\S]*$/, '').replace(/Vault Payload:\s*\S+/g, '').trim();
                 var keys = Object.keys(map).filter(function(k) {
                     return k.length > 0 && typeof map[k] === 'string';
                 }).sort(function(a, b) {

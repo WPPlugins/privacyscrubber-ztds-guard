@@ -4,9 +4,9 @@
  * 
  * 100% In-Browser Volatile RAM execution (<0.4ms latency).
  * Zero server data transmission. Zero external network dependencies.
- * Conforms to IETF Standards Track & U.S. / International Patents Pending.
+ * Conforms to ZTDS RFC v1.0 & IETF draft-sibiryakov-ztds-protocol-02.
  * 
- * @version 2.5.5
+ * @version 2.5.6
  * @license GPL-2.0+ / Commercial
  */
 
@@ -88,9 +88,13 @@
     }
 
     var BASE_RULES = [
-        // 0. API Keys, Cloud Credentials, JWTs & Private Keys
+        // 0. API Keys, Cloud Credentials, DB URIs, Webhooks, Env Secrets, JWTs & Private Keys
         { type: 'SECRET', regex: /-----BEGIN (?:RSA |EC |PGP |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----[\s\S]{10,8192}?-----END (?:RSA |EC |PGP |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----/g },
         { type: 'SECRET', regex: /\b(?:sk-ant-(?:api\d{2}|admin\d{2}|sid\d{2})-[a-zA-Z0-9_-]{16,128}|(?:sk|pk)-(?:proj-)?[a-zA-Z0-9_-]{20,}|(?:AKIA|ASIA|AGPA|AIDA|AROA|AIPA)[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|(?:ghp|gho|ghu|ghs|ghr|glpat|xox[baprs])[-_][A-Za-z0-9_-]{10,}|github_pat_[a-zA-Z0-9]{20,30}_[a-zA-Z0-9]{40,80}|(?:[rs]k)_(?:test|live)_[a-zA-Z0-9]{10,}|eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,})\b/g },
+        { type: 'SECRET', regex: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql):\/\/[^\s'"<>]{8,256}/gi },
+        { type: 'SECRET', regex: /https:\/\/(?:hooks\.slack\.com\/services\/[A-Za-z0-9/_-]{12,}|discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{16,})/gi },
+        { type: 'SECRET', useCaptureGroup: true, regex: /(?:[?&](?:api_key|apikey|access_token|token|secret|auth|password|sig|key)=)([^&\s'"<>]{8,})/gi },
+        { type: 'SECRET', useCaptureGroup: true, regex: /(?:AWS_SECRET_ACCESS_KEY|DB_PASSWORD|DATABASE_URL|API_SECRET|CLIENT_SECRET|PRIVATE_KEY|SECRET_KEY)\s*[:=]\s*['"]?([^\s'"\n]{8,})/gi },
         // 1. Credit Card Numbers (standard 13-19 digits, checksum validated)
         { type: 'CREDIT_CARD', regex: /\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13}|3(?:0[0-5]|[68][0-9])[0-9]{11}|6(?:011|5[0-9]{2})[0-9]{12}|(?:2131|1800|35\d{3})\d{11})\b/g, validate: passesCardChecksum },
         { type: 'CREDIT_CARD', regex: /\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{2,4}\b/g, validate: passesCardChecksum },
@@ -553,7 +557,7 @@
      * in browser RAM AND the full tokenMap + field snapshot is sealed in _ztds_vault_payload so WordPress MySQL
      * stores zero raw PII.
      */
-    function computeOutboundFieldValue(field, rawValue, fullScrubbed, tokenMap) {
+    function computeOutboundFieldValue(field, rawValue, fullScrubbed, tokenMap, scrubResult) {
         var mode = String(config.routingMode || 'smart_crm').toLowerCase();
         if (mode === 'strict' || mode === 'strict_zero_egress') {
             return applyFormatPreservingFieldTokens(field, fullScrubbed, tokenMap);
@@ -561,8 +565,15 @@
         // Smart CRM mode:
         // Mask all non-contact PII/Secrets/Vertical tokens in the live outbound field value (longest first),
         // preserving Name, Email, and Phone for CRM & Gmail Reply-To while sealing all tokens for MySQL scrubbing.
+        // P0: NEVER bypass Free-tier overflow truncation in smart_crm mode — raw tail past charLimit MUST be dropped locally.
+        var isTruncated = Boolean(
+            (scrubResult && scrubResult.truncated) ||
+            (!config.isPro && typeof config.charLimit === 'number' && config.charLimit > 0 && config.charLimit < 1000000 && typeof rawValue === 'string' && rawValue.length > config.charLimit)
+        );
         var contactOnlyTypes = /^\[(?:NAME|EMAIL|PHONE)_\d+\]$/;
-        var smartText = rawValue;
+        var smartText = isTruncated
+            ? (rawValue.slice(0, config.charLimit) + '\n[ZTDS_TRUNCATED: Content beyond ' + config.charLimit + '-char Free limit redacted locally]')
+            : rawValue;
         var highRiskKeys = Object.keys(tokenMap).filter(function(tok) {
             return !contactOnlyTypes.test(tok) && typeof tokenMap[tok] === 'string' && tokenMap[tok].length > 0;
         }).sort(function(a, b) {
@@ -636,12 +647,12 @@
         var result;
         if (!config.isPro && typeof config.charLimit === 'number' && config.charLimit > 0 && config.charLimit < 1000000 && rawValue.length > config.charLimit) {
             var headSlice = rawValue.slice(0, config.charLimit);
-            var tailSlice = rawValue.slice(config.charLimit);
             var headRes = scrubTextLocal(headSlice, config.profile, tokenMap);
             result = {
-                scrubbedText: headRes.scrubbedText + tailSlice,
+                scrubbedText: headRes.scrubbedText + '\n[ZTDS_TRUNCATED: Content beyond ' + config.charLimit + '-char Free limit redacted locally]',
                 tokenMap: headRes.tokenMap,
-                count: headRes.count
+                count: headRes.count + 1,
+                truncated: true
             };
         } else {
             result = scrubTextLocal(rawValue, config.profile, tokenMap);
@@ -723,7 +734,7 @@
                     if (result && result.count > 0) {
                         field.__ztds_raw_val__ = rawValue;
                         Object.assign(mergedTokenMap, result.tokenMap);
-                        var formattedVal = computeOutboundFieldValue(field, rawValue, result.scrubbedText, mergedTokenMap);
+                        var formattedVal = computeOutboundFieldValue(field, rawValue, result.scrubbedText, mergedTokenMap, result);
                         if (isEditable) {
                             field.textContent = formattedVal;
                         } else {
@@ -791,7 +802,7 @@
                         if (res && res.count > 0) {
                             field.__ztds_raw_val__ = val;
                             Object.assign(syncMap, res.tokenMap);
-                            var formattedSyncVal = computeOutboundFieldValue(field, val, res.scrubbedText, syncMap);
+                            var formattedSyncVal = computeOutboundFieldValue(field, val, res.scrubbedText, syncMap, res);
                             if (isEditable) {
                                 field.textContent = formattedSyncVal;
                             } else {
@@ -853,7 +864,7 @@
                             var res = scrubFieldValueUnified(domField, input.value, tokenMap);
                             if (res && res.count > 0) {
                                 Object.assign(tokenMap, res.tokenMap);
-                                input.value = computeOutboundFieldValue(domField, input.value, res.scrubbedText, tokenMap);
+                                input.value = computeOutboundFieldValue(domField, input.value, res.scrubbedText, tokenMap, res);
                                 cf7ScrubCount += res.count;
                             }
                         } catch (_) {}
@@ -973,8 +984,8 @@
 
             var isStrictMode = String(config.routingMode || 'smart_crm').toLowerCase() === 'strict' || String(config.routingMode || '').toLowerCase() === 'strict_zero_egress';
             var modeCopy = isStrictMode
-                ? 'Your name, email, phone &amp; sensitive details are masked in your browser before sending &mdash; zero data leaks.'
-                : 'Sensitive IDs, payment cards &amp; secrets in your message are masked in your browser before sending (contact fields kept for reply; scrubbed at rest).';
+                ? 'Your name, email, phone &amp; sensitive details are masked in your browser before sending &mdash; never sent unmasked.'
+                : 'Sensitive IDs, payment cards &amp; secrets in your message are masked in your browser before sending (contact fields kept for reply; masked in database storage).';
             var psCredit = hasLinks
                 ? modeCopy + ' Powered by <a href="' + psHref + '" target="_blank" rel="noopener noreferrer" style="color:#0369a1;font-weight:600;text-decoration:underline;text-underline-offset:2px;">PrivacyScrubber</a>'
                 : modeCopy + ' Powered by <strong>PrivacyScrubber</strong>';
@@ -1057,7 +1068,7 @@
             }).catch(function() {});
         },
         encryptTokenMap: encryptTokenMap,
-        version: '2.5.5'
+        version: '2.5.6'
     };
 
 })(window, document);

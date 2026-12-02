@@ -2,8 +2,8 @@
 /**
  * Plugin Name: PrivacyScrubber ZTDS Guard
  * Plugin URI: https://privacyscrubber.com/integrations/wordpress/
- * Description: Zero-Trust Data Sanitization (ZTDS™) client-side PII sanitizer for WordPress forms (Contact Form 7, WPForms, Gravity Forms, Elementor, Fluent Forms). Tokenizes sensitive personal, medical, and financial data in browser RAM before transmission to network or AI.
- * Version: 2.5.5
+ * Description: Zero-Trust Data Sanitization (ZTDS™) client-side PII sanitizer for WordPress forms (Contact Form 7, WPForms, Gravity Forms, Elementor, Fluent Forms). Masks sensitive personal, medical, and financial data on the visitor's device before sending to your server or AI.
+ * Version: 2.5.6
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: BrandMeWeb & PrivacyScrubber Team
@@ -15,7 +15,7 @@
 
 defined('ABSPATH') || exit;
 
-define('ZTDS_WP_VERSION', '2.5.5');
+define('ZTDS_WP_VERSION', '2.5.6');
 define('ZTDS_WP_PATH', plugin_dir_path(__FILE__));
 define('ZTDS_WP_URL', plugin_dir_url(__FILE__));
 
@@ -418,8 +418,8 @@ class ZTDS_WP_Guard {
         $routing_mode = strtolower((string) get_option('ztds_routing_mode', 'smart_crm'));
         $is_strict_mode = ($routing_mode === 'strict' || $routing_mode === 'strict_zero_egress');
         $mode_copy = $is_strict_mode
-            ? 'Your name, email, phone &amp; sensitive details are masked in your browser before sending &mdash; zero data leaks.'
-            : 'Sensitive IDs, payment cards &amp; secrets in your message are masked in your browser before sending (contact fields kept for reply; scrubbed at rest).';
+            ? 'Your name, email, phone &amp; sensitive details are masked in your browser before sending &mdash; never sent unmasked.'
+            : 'Sensitive IDs, payment cards &amp; secrets in your message are masked in your browser before sending (contact fields kept for reply; masked in database storage).';
         $ps_credit = $badge_links
             ? $mode_copy . ' Powered by <a href="' . esc_url($ps_url) . '" target="_blank" rel="noopener noreferrer" style="color:#0369a1;font-weight:600;text-decoration:underline;text-underline-offset:2px;">PrivacyScrubber</a>'
             : $mode_copy . ' Powered by <strong>PrivacyScrubber</strong>';
@@ -694,7 +694,7 @@ class ZTDS_WP_Guard {
 
                 $footer = "\n\n---\n[PrivacyScrubber ZTDS™ Guard — Lead Action & Zero-Trust Vault]\n";
                 if (!empty($staff_card_url)) {
-                    $footer .= "• 1-Tap Staff Lead Card (Call / WhatsApp / Reply / Save Contact in Browser RAM — No WP-Admin Login):\n" . $staff_card_url . "\n\n";
+                    $footer .= "• 1-Tap Staff Lead Card (Call / WhatsApp / Reply / Save Contact on Your Device — No WP-Admin Login):\n" . $staff_card_url . "\n\n";
                 }
                 if (!empty($ai_safe)) {
                     $footer .= "• AI-Safe Copy (100% Sanitized for ChatGPT / Claude / CRM AI Copilots):\n" . $ai_safe . "\n\n";
@@ -706,9 +706,24 @@ class ZTDS_WP_Guard {
         return $components;
     }
 
+    private static function b64u_encode($bin) {
+        return rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+    }
+
+    private static function b64u_decode($str) {
+        if (!is_string($str) || $str === '') {
+            return false;
+        }
+        $pad = strlen($str) % 4;
+        if ($pad > 0) {
+            $str .= str_repeat('=', 4 - $pad);
+        }
+        return base64_decode(strtr($str, '-_', '+/'), true);
+    }
+
     /**
      * Decode transit payload (ztds_v1_kxor / ztds_v1_sync) in PHP RAM, validate token map schema,
-     * and re-seal with admin-only secret (ztds_v2_adm:<iv>:<hmac16>:<b64>).
+     * and re-seal with admin-only secret (ztds_v3_gcm:<iv_b64u>:<ct_tag_b64u>, legacy ztds_v2_adm fallback).
      */
     private function unwrap_and_reseal_vault_payload($vault_data) {
         if (!is_string($vault_data) || strlen($vault_data) < 16 || strlen($vault_data) > 32768) {
@@ -792,6 +807,19 @@ class ZTDS_WP_Guard {
         }
 
         $admin_secret = self::get_admin_vault_secret();
+        if (function_exists('openssl_encrypt') && function_exists('openssl_get_cipher_methods') && in_array('aes-256-gcm', openssl_get_cipher_methods(), true)) {
+            $aes_key = hash('sha256', $admin_secret, true);
+            $iv = function_exists('random_bytes')
+                ? random_bytes(12)
+                : substr(hash('sha256', wp_generate_password(32, true, true) . uniqid('', true), true), 0, 12);
+            $tag = '';
+            $ct = openssl_encrypt($clean_json, 'aes-256-gcm', $aes_key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+            if ($ct !== false && strlen($tag) === 16) {
+                return 'ztds_v3_gcm:' . self::b64u_encode($iv) . ':' . self::b64u_encode($ct . $tag);
+            }
+        }
+
+        // Legacy fallback only when OpenSSL AES-256-GCM is unavailable on the host
         $adm_iv = strtolower(wp_generate_password(16, false, false));
         $adm_key = $admin_secret . ':' . $adm_iv;
         $adm_key_len = strlen($adm_key);
@@ -806,10 +834,36 @@ class ZTDS_WP_Guard {
     }
 
     /**
-     * Unseal ztds_v2_adm payload in PHP RAM using Admin Vault Secret
+     * Unseal ztds_v3_gcm (AES-256-GCM) or legacy ztds_v2_adm payload in PHP RAM using Admin Vault Secret
      */
     private function unseal_adm_vault_in_ram($sealed_adm) {
-        if (!is_string($sealed_adm) || strpos($sealed_adm, 'ztds_v2_adm:') !== 0) {
+        if (!is_string($sealed_adm)) {
+            return array();
+        }
+        if (strpos($sealed_adm, 'ztds_v3_gcm:') === 0) {
+            if (!function_exists('openssl_decrypt')) {
+                return array();
+            }
+            $parts = explode(':', substr($sealed_adm, strlen('ztds_v3_gcm:')), 2);
+            if (count($parts) < 2) {
+                return array();
+            }
+            $iv = self::b64u_decode($parts[0]);
+            $ct_and_tag = self::b64u_decode($parts[1]);
+            if ($iv === false || $ct_and_tag === false || strlen($iv) !== 12 || strlen($ct_and_tag) < 16) {
+                return array();
+            }
+            $ct = substr($ct_and_tag, 0, -16);
+            $tag = substr($ct_and_tag, -16);
+            $aes_key = hash('sha256', self::get_admin_vault_secret(), true);
+            $plain = openssl_decrypt($ct, 'aes-256-gcm', $aes_key, OPENSSL_RAW_DATA, $iv, $tag);
+            if ($plain === false || $plain === '') {
+                return array();
+            }
+            $decoded = json_decode($plain, true);
+            return is_array($decoded) ? $decoded : array();
+        }
+        if (strpos($sealed_adm, 'ztds_v2_adm:') !== 0) {
             return array();
         }
         $parts = explode(':', substr($sealed_adm, strlen('ztds_v2_adm:')), 3);
@@ -1041,20 +1095,29 @@ class ZTDS_WP_Guard {
      * Sanitize native WordPress comment storage (#commentform) before wp_comments MySQL insert
      */
     public function scrub_wp_comment_storage($commentdata) {
-        if (!is_array($commentdata) || empty($this->current_request_clean_map) || !is_array($this->current_request_clean_map)) {
+        if (!is_array($commentdata)) {
             return $commentdata;
         }
-        $rev_map = self::build_reverse_token_map($this->current_request_clean_map);
-        if (empty($rev_map)) {
-            return $commentdata;
-        }
-        if (!empty($commentdata['comment_content']) && is_string($commentdata['comment_content'])) {
+        $has_map = !empty($this->current_request_clean_map) && is_array($this->current_request_clean_map);
+        $rev_map = $has_map ? self::build_reverse_token_map($this->current_request_clean_map) : array();
+        if (!empty($rev_map) && !empty($commentdata['comment_content']) && is_string($commentdata['comment_content'])) {
             $commentdata['comment_content'] = strtr($commentdata['comment_content'], $rev_map);
         }
         $mode = strtolower((string) get_option('ztds_routing_mode', 'smart_crm'));
         if ($mode === 'strict' || $mode === 'strict_zero_egress') {
-            if (!empty($commentdata['comment_author']) && is_string($commentdata['comment_author'])) {
+            if (!empty($rev_map) && !empty($commentdata['comment_author']) && is_string($commentdata['comment_author'])) {
                 $commentdata['comment_author'] = strtr($commentdata['comment_author'], $rev_map);
+            }
+            if (!empty($commentdata['comment_author_email']) && is_string($commentdata['comment_author_email'])) {
+                $raw_email = trim($commentdata['comment_author_email']);
+                $mapped_email = !empty($rev_map) ? strtr($raw_email, $rev_map) : $raw_email;
+                if (preg_match('/^\[EMAIL_(\d+)\]$/i', $mapped_email, $em)) {
+                    $commentdata['comment_author_email'] = 'email-' . $em[1] . '@ztds-redacted.org';
+                } elseif (preg_match('/^email-\d+@ztds-redacted\.org$/i', $mapped_email)) {
+                    $commentdata['comment_author_email'] = $mapped_email;
+                } elseif (strpos($mapped_email, '@') !== false) {
+                    $commentdata['comment_author_email'] = 'email-' . substr(hash('sha256', strtolower($raw_email)), 0, 8) . '@ztds-redacted.org';
+                }
             }
         }
         return $commentdata;
@@ -1258,18 +1321,18 @@ class ZTDS_WP_Guard {
                     </div>
                     <div>
                         <h1 style="margin:0;font-size:17px;font-weight:700;color:#ffffff;">1-Tap Staff Lead Card</h1>
-                        <div style="font-size:12px;color:#94a3b8;"><?php echo esc_html($site_host); ?> &middot; Client-RAM Decryption</div>
+                        <div style="font-size:12px;color:#94a3b8;"><?php echo esc_html($site_host); ?> &middot; On-Device Unlock</div>
                     </div>
                 </div>
-                <span class="ztds-badge" id="ztds_card_status_badge">RAM-ONLY &middot; ZERO SERVER LOGS</span>
+                <span class="ztds-badge" id="ztds_card_status_badge">ON-DEVICE ONLY &middot; ZERO SERVER LOGS</span>
             </div>
 
             <p style="margin:0 0 12px;font-size:12.5px;color:#cbd5e1;">
-                Unsealed 100% locally in your device memory via RFC 3986 client-only URI fragment. Use the 1-tap buttons below to call, reply, message on WhatsApp, or save the client contact without logging into WordPress Admin.
+                Unlocked privately in your browser (the unlock link stays on your device and is never sent to our servers). Use the 1-tap buttons below to call, reply, message on WhatsApp, or save the client contact without logging into WordPress Admin.
             </p>
 
             <div id="ztds_pin_gate" class="ztds-pin-box" style="display:none;">
-                <div style="font-size:14px;font-weight:700;color:#f8fafc;margin-bottom:6px;">Enter Team PIN to Unlock Lead in Browser RAM</div>
+                <div style="font-size:14px;font-weight:700;color:#f8fafc;margin-bottom:6px;">Enter Team PIN to Unlock This Lead</div>
                 <div style="font-size:12px;color:#94a3b8;margin-bottom:14px;">Your PIN is remembered locally on this device so future leads open in 1 tap.</div>
                 <div>
                     <input type="password" id="ztds_pin_input" class="ztds-pin-input" placeholder="••••" aria-label="Team PIN">
@@ -1293,7 +1356,7 @@ class ZTDS_WP_Guard {
             </div>
 
             <div id="ztds_empty_error" style="display:none;padding:18px;border-radius:10px;background:rgba(127,29,29,0.25);border:1px solid rgba(248,113,113,0.4);color:#fca5a5;font-size:13px;">
-                No encrypted lead seal (<code>#ztds_seal=...</code>) was found in the URL fragment. Please open the full link directly from your notification email or WP-Admin Encrypted Inbox.
+                No encrypted lead seal (<code>#ztds_seal=...</code>) was found in this link. Please open the full link directly from your notification email or WP-Admin Encrypted Inbox.
             </div>
         </div>
 
@@ -1428,7 +1491,7 @@ class ZTDS_WP_Guard {
             leadContent.style.display = 'block';
             if (statusBadge) {
                 if (isAuthenticatedV2) {
-                    statusBadge.textContent = 'AUTHENTICATED RAM SEAL · AES-256-GCM';
+                    statusBadge.textContent = 'VERIFIED ON-DEVICE UNLOCK · AES-256-GCM';
                 } else {
                     statusBadge.textContent = 'LEGACY SEAL (UNVERIFIED)';
                     statusBadge.style.background = 'rgba(245, 158, 11, 0.14)';
@@ -1592,7 +1655,7 @@ class ZTDS_WP_Guard {
                 renderLeadCard(decoded.data, decoded.isAuthenticatedV2);
             } else {
                 emptyErr.style.display = 'block';
-                emptyErr.textContent = 'Could not unseal lead card in browser RAM. The link may be truncated or tampered.';
+                emptyErr.textContent = 'Could not unlock this lead card on your device. Reopen the full link from your email or WP-Admin.';
             }
         }
     })();
@@ -1840,7 +1903,7 @@ class ZTDS_WP_Guard {
                 <div class="ztds-kpi-grid">
                     <div class="ztds-kpi-box">
                         <div style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#94a3b8;">Active Compliance Profile</div>
-                        <div style="font-size:14px; font-weight:700; color:#38bdf8; margin-top:3px; font-family:monospace;"><?php echo esc_html($profile); ?> &middot; &lt;0.4ms RAM</div>
+                        <div style="font-size:14px; font-weight:700; color:#38bdf8; margin-top:3px; font-family:monospace;"><?php echo esc_html($profile); ?> &middot; &lt;0.4ms On-Device</div>
                     </div>
                     <div class="ztds-kpi-box">
                         <div style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#94a3b8;">Encrypted Vault Inbox</div>
@@ -1848,7 +1911,7 @@ class ZTDS_WP_Guard {
                     </div>
                     <div class="ztds-kpi-box">
                         <div style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#94a3b8;">Zero-MySQL-Leakage Vault</div>
-                        <div style="font-size:14px; font-weight:700; color:#f8fafc; margin-top:3px; font-family:monospace;">1-Click Reveal (HMAC-SHA256)</div>
+                        <div style="font-size:14px; font-weight:700; color:#f8fafc; margin-top:3px; font-family:monospace;">1-Click Reveal (AES-256-GCM)</div>
                     </div>
                     <div class="ztds-kpi-box">
                         <div style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#94a3b8;">Level 1 Domain Certificate</div>
@@ -1888,7 +1951,7 @@ class ZTDS_WP_Guard {
                         <td>
                             <input type="text" id="ztds_license_key" name="ztds_license_key" value="<?php echo esc_attr($license_key); ?>" class="regular-text" placeholder="PS-SDK-XXXX or PS-TEAMS-XXXX (or paste activation URL)">
                             <p class="description">
-                                Enter your PrivacyScrubber Developer SDK ($299/mo) or TEAMS ($99/mo) key (or paste your activation URL) to unlock unlimited character throughput and all 30 industry profiles.
+                                Enter your PrivacyScrubber Developer SDK ($299/mo) or TEAMS ($99/mo) key to remove character quotas and enable Custom Confidential Terms across WordPress forms.
                                 <?php if (!$is_pro) : ?>
                                     <a href="https://privacyscrubber.com/pricing/?tier=teams&amp;trial=true&amp;utm_source=wp_guard_admin&amp;utm_medium=license_row" target="_blank" rel="noopener noreferrer" style="font-weight:600; margin-left:4px;">Start 7-Day B2B Trial &nearr;</a>
                                     &middot;
@@ -1902,7 +1965,7 @@ class ZTDS_WP_Guard {
                         <th scope="row"><label for="ztds_profile">Detection Profile</label></th>
                         <td>
                             <select id="ztds_profile" name="ztds_profile">
-                                <option value="General" <?php selected($profile, 'General'); ?>>General (Universal PII: Names, Phones, Emails, IDs, Cards — 15k Free Quota)</option>
+                                <option value="General" <?php selected($profile, 'General'); ?>>General Protection (Names, Phones, Emails, IDs, Cards — 15k Free Limit)</option>
                                 <option value="Medical" <?php selected($profile, 'Medical'); ?>>Medical &amp; Healthcare (HIPAA Safe Harbor: MRNs, NPI, ICD-10, Patient IDs)</option>
                                 <option value="Legal" <?php selected($profile, 'Legal'); ?>>Legal &amp; Attorney-Client (Matters, Privilege, Bates, Docket IDs)</option>
                                 <option value="Finance" <?php selected($profile, 'Finance'); ?>>Finance &amp; Banking (IBAN, SWIFT, Routing, Tax IDs, Ledgers)</option>
@@ -1927,16 +1990,16 @@ class ZTDS_WP_Guard {
                                         <strong style="color:#0f172a; font-size:13.5px;">Smart CRM &amp; Email Safe Mode (Recommended for Sales &amp; Support Teams)</strong>
                                         <span style="display:inline-block; margin-left:6px; padding:1px 7px; border-radius:9999px; background:#059669; color:#ffffff; font-size:10px; font-weight:700; text-transform:uppercase;">Zero Sales Friction</span>
                                         <span style="display:block; color:#334155; font-size:12.5px; margin-top:4px; line-height:1.45;">
-                                            Passes business contact fields (<strong>Name, Email, Phone</strong>) to your CRM (HubSpot, Bitrix24, AmoCRM, Pipedrive) and Gmail <code>Reply-To</code> so sales managers work with zero extra clicks &mdash; while <strong>masking accidental high-risk PII in free-text messages</strong> (Credit Cards, SSNs, Passports, IBANs, Medical Notes, Secrets) in browser RAM (&lt;0.4ms) and storing <strong>zero raw PII in WordPress MySQL</strong>.
+                                            Passes business contact fields (<strong>Name, Email, Phone</strong>) to your CRM (HubSpot, Pipedrive, or Salesforce) and Gmail <code>Reply-To</code> so sales managers work with zero extra clicks &mdash; while <strong>masking accidental high-risk PII in free-text messages</strong> (Credit Cards, SSNs, Passports, IBANs, Medical Notes, Secrets) in the visitor's browser (&lt;0.4ms) and storing <strong>zero raw PII in WordPress MySQL</strong>.
                                         </span>
                                     </span>
                                 </label>
                                 <label style="display:flex; align-items:flex-start; gap:10px; padding:12px 14px; border-radius:10px; border:1px solid <?php echo $routing_mode === 'strict' ? '#0284c7' : '#cbd5e1'; ?>; background:<?php echo $routing_mode === 'strict' ? '#f0f9ff' : '#f8fafc'; ?>; cursor:pointer;">
                                     <input type="radio" name="ztds_routing_mode" value="strict" <?php checked($routing_mode, 'strict'); ?> style="margin-top:3px;">
                                     <span>
-                                        <strong style="color:#0f172a; font-size:13.5px;">Strict Zero-Egress Mode (For Medical HIPAA, Legal Privilege &amp; High-Security Intake)</strong>
+                                        <strong style="color:#0f172a; font-size:13.5px;">Strict Full-Hide Mode — Zero Network &amp; Cloud Leakage (For Medical HIPAA, Legal Privilege &amp; High-Security Intake)</strong>
                                         <span style="display:block; color:#334155; font-size:12.5px; margin-top:4px; line-height:1.45;">
-                                            Tokenizes <strong>100% of fields</strong> (including Name, Email, Phone, and Message) in the visitor's browser before HTTP departure. Staff open leads in 1 tap from email/CRM via the <strong>1-Tap Staff Lead Card</strong> (<code>#ztds_seal</code> client-RAM link) without logging into WordPress Admin.
+                                            Hides <strong>100% of fields</strong> (including Name, Email, Phone, and Message) inside the visitor's browser before sending. Staff open leads in 1 tap from email/CRM via the <strong>1-Tap Staff Lead Card</strong> (<code>#ztds_seal</code> on-device link) without logging into WordPress Admin.
                                         </span>
                                     </span>
                                 </label>
@@ -1963,7 +2026,7 @@ class ZTDS_WP_Guard {
                             <input type="hidden" name="ztds_badge_links" value="0">
                             <label style="display:block; margin-bottom:12px;">
                                 <input type="checkbox" name="ztds_badge_links" value="1" <?php checked($badge_links, '1'); ?>>
-                                Include clickable verification &amp; SEO links to <code>privacyscrubber.com</code>, <code>ztds.ai/verify/</code>, and <code>ztds.ai/registry/</code> inside the seal.
+                                Include clickable verification links to <code>privacyscrubber.com</code>, <code>ztds.ai/verify/</code>, and <code>ztds.ai/registry/</code> inside the seal.
                             </label>
                             <div style="max-width:480px; padding:12px 14px; border-radius:10px; background:#f8fafc; border:1px dashed #cbd5e1;">
                                 <div style="font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:#475569; margin-bottom:2px;">Live Frontend Seal Preview (<?php echo esc_html($site_domain); ?>)</div>
@@ -1976,10 +2039,10 @@ class ZTDS_WP_Guard {
                     </tr>
 
                     <tr>
-                        <th scope="row"><label for="ztds_custom_terms">Custom Confidential Terms</label></th>
+                        <th scope="row"><label for="ztds_custom_terms">Custom Confidential Terms <span style="display:inline-block;padding:1px 6px;border-radius:4px;background:#e0f2fe;color:#0369a1;font-size:10px;font-weight:700;vertical-align:middle;">PRO / TEAMS</span></label></th>
                         <td>
-                            <input type="text" id="ztds_custom_terms" name="ztds_custom_terms" value="<?php echo esc_attr($custom_terms); ?>" class="regular-text" placeholder="Project Helios, Client Acme, Internal Code 99">
-                            <p class="description">Comma-separated proprietary names, project codenames, or confidential phrases to mask as <code>[CUSTOM_1]</code> before form submission.</p>
+                            <input type="text" id="ztds_custom_terms" name="ztds_custom_terms" value="<?php echo esc_attr($custom_terms); ?>" class="regular-text" placeholder="Project Helios, Client Acme, Internal Code 99" <?php if (!defined('ZTDS_WP_ORG_EDITION') || !ZTDS_WP_ORG_EDITION) { disabled(!$is_pro, true); } ?>>
+                            <p class="description">Comma-separated company names, project codenames, or private phrases to hide automatically as <code>[CUSTOM_1]</code> before submission<?php if (!$is_pro && (!defined('ZTDS_WP_ORG_EDITION') || !ZTDS_WP_ORG_EDITION)) : ?> (requires an active PRO, TEAMS, or Developer SDK key)<?php endif; ?>.</p>
                         </td>
                     </tr>
 
@@ -1995,7 +2058,7 @@ class ZTDS_WP_Guard {
                         <th scope="row"><label for="ztds_site_public_key">Site Public Key (Dual-Envelope)</label></th>
                         <td>
                             <input type="text" id="ztds_site_public_key" name="ztds_site_public_key" value="<?php echo esc_attr($site_key); ?>" class="regular-text" readonly style="background:#f8fafc; font-family:monospace;">
-                            <p class="description">Unique cryptographic salt used by visitors' browsers to seal the encrypted token map.</p>
+                            <p class="description">Unique site key used by visitors' browsers to lock each submission's private unlock envelope.</p>
                         </td>
                     </tr>
                 </table>
@@ -2004,23 +2067,23 @@ class ZTDS_WP_Guard {
             </form>
 
             <div style="margin-top: 24px; padding: 16px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; color: #166534; font-size: 13px;">
-                <strong>Dual-Envelope &amp; 1-Tap Staff Workflow Guarantee:</strong> Whether you use <strong>Smart CRM Mode</strong> or <strong>Strict Zero-Egress Mode</strong>, WordPress MySQL stores zero raw PII, and non-technical staff can call, reply, or WhatsApp leads in 1 tap via the client-RAM <strong>Staff Lead Card</strong> without logging into <code>wp-admin</code>.
+                <strong>Dual-Envelope &amp; 1-Tap Staff Workflow Guarantee:</strong> Whether you use <strong>Smart CRM Mode</strong> or <strong>Strict Full-Hide Mode</strong>, WordPress MySQL stores zero raw PII, and non-technical staff can call, reply, or WhatsApp leads in 1 tap via the on-device <strong>Staff Lead Card</strong> without logging into <code>wp-admin</code>.
             </div>
 
             <div id="ztds-encrypted-inbox" class="ztds-card" style="margin-top: 22px;">
                 <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
                     <div style="max-width: 600px;">
                         <div style="display:flex; align-items:center; gap:8px;">
-                            <h2 style="margin:0; font-size:16px; color:#0f172a;">ZTDS Encrypted Submissions Inbox (1-Click Local RAM Reveal)</h2>
+                            <h2 style="margin:0; font-size:16px; color:#0f172a;">Encrypted Submissions Inbox (1-Click On-Device Reveal)</h2>
                             <span style="background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd; font-size:11px; font-weight:700; padding:2px 8px; border-radius:9999px;"><?php echo count($encrypted_inbox); ?> Stored</span>
                         </div>
                         <p style="color:#475569; font-size:13px; margin:5px 0 0 0; line-height:1.45;">
-                            Works automatically with Contact Form 7 (even without Flamingo), WPForms, Gravity Forms, Elementor, and Fluent Forms. Raw personal data is never stored in MySQL—click <strong>Reveal Real Data</strong> to unmask inline, or open the <strong>1-Tap Staff Card</strong> for Call / WhatsApp / Email / vCard actions.
+                            Works automatically with Contact Form 7 (even without Flamingo), WPForms, Gravity Forms, Elementor, and Fluent Forms. Raw personal data is never stored in MySQL—click <strong>Reveal Real Data</strong> to show original values on your screen, or open the <strong>1-Tap Staff Card</strong> for Call / WhatsApp / Email / vCard actions.
                         </p>
                     </div>
                     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
                         <?php if (!empty($encrypted_inbox)) : ?>
-                            <button type="button" id="ztds_reveal_all_btn" class="button button-primary">Reveal All in Browser RAM</button>
+                            <button type="button" id="ztds_reveal_all_btn" class="button button-primary">Reveal All on Screen</button>
                         <?php endif; ?>
                         <form method="post" style="margin:0; display:inline-flex; gap:8px;">
                             <?php wp_nonce_field('ztds_clear_inbox_action', 'ztds_clear_inbox_nonce'); ?>
@@ -2041,8 +2104,8 @@ class ZTDS_WP_Guard {
                         <thead>
                             <tr>
                                 <th style="width:145px; font-weight:600; color:#334155;">Timestamp</th>
-                                <th style="font-weight:600; color:#334155;">Sanitized Form Fields (Zero Plaintext in MySQL)</th>
-                                <th style="width:175px; text-align:right; font-weight:600; color:#334155;">Local RAM &amp; Staff Actions</th>
+                                <th style="font-weight:600; color:#334155;">Protected Form Fields (Zero Raw Data in MySQL)</th>
+                                <th style="width:175px; text-align:right; font-weight:600; color:#334155;">Reveal &amp; Staff Actions</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -2077,11 +2140,11 @@ class ZTDS_WP_Guard {
                     <button type="button" id="ztds_load_sample_btn" class="button button-secondary" style="font-size:12px;" data-sample-payload="<?php echo esc_attr($sample_payload); ?>">Load Sample Encrypted Email</button>
                 </div>
                 <p style="color:#475569; font-size:13px; margin:0 0 12px 0; line-height:1.45;">
-                    Paste any sanitized form submission or email notification containing tokens (e.g., <code>[NAME_1]</code>, <code>email-1@ztds-redacted.org</code>, <code>[PHONE_1]</code>) along with its <code>Vault Payload</code> string (<code>ztds_v2_adm:...</code> or <code>ztds_v1_...</code>) to decrypt and reveal the real data 100% locally in your browser RAM.
+                    Paste any sanitized form submission or email notification containing tokens (e.g., <code>[NAME_1]</code>, <code>email-1@ztds-redacted.org</code>, <code>[PHONE_1]</code>) along with its <code>Vault Payload</code> string (<code>ztds_v3_gcm:...</code>, <code>ztds_v2_adm:...</code>, or <code>ztds_v1_...</code>) to decrypt and reveal the real data privately in your browser.
                 </p>
-                <textarea id="ztds_manual_decrypt_input" aria-label="Sanitized email body and Vault Payload string for local browser decryption" rows="4" style="width:100%; font-family:monospace; font-size:13px; margin-bottom:12px; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:#f8fafc;" placeholder="Paste sanitized email body and ztds_v2_adm:... vault payload here (or click 'Load Sample Encrypted Email' above to test)"></textarea>
+                <textarea id="ztds_manual_decrypt_input" aria-label="Sanitized email body and Vault Payload string for local browser decryption" rows="4" style="width:100%; font-family:monospace; font-size:13px; margin-bottom:12px; padding:10px 12px; border:1px solid #cbd5e1; border-radius:8px; background:#f8fafc;" placeholder="Paste sanitized email body and ztds_v3_gcm:... or ztds_v2_adm:... vault payload here (or click 'Load Sample Encrypted Email' above to test)"></textarea>
                 <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px;">
-                    <button type="button" id="ztds_manual_decrypt_btn" class="button button-primary">Decrypt &amp; Reveal in Browser RAM</button>
+                    <button type="button" id="ztds_manual_decrypt_btn" class="button button-primary">Unlock &amp; Reveal Locally</button>
                     <button type="button" id="ztds_manual_copy_btn" class="button button-secondary" style="display:none;">Copy Decrypted Text</button>
                     <button type="button" id="ztds_manual_clear_btn" class="button button-secondary">Clear</button>
                     <span style="font-size:12px; color:#475569; margin-left:4px;">Uses this site's isolated Admin Vault Secret directly in browser memory.</span>
@@ -2095,10 +2158,10 @@ class ZTDS_WP_Guard {
                     // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Static SVG logo
                     echo self::get_ztds_logo_svg(20);
                     ?>
-                    <h2 style="margin:0; font-size:15px; color:#38bdf8;">Enterprise AI Webhooks, Backend SDK &amp; CISO Compliance Certificates</h2>
+                    <h2 style="margin:0; font-size:15px; color:#38bdf8;">Enterprise AI Webhooks, Backend SDK &amp; CISO Audit Receipts</h2>
                 </div>
                 <p style="color:#cbd5e1; font-size:13px; line-height:1.5; margin-bottom:12px;">
-                    Need to de-tokenize leads inside backend Node.js/Python microservices, sanitize Zapier / Make / n8n AI webhooks across 30 specialized industry verticals (HIPAA Safe Harbor, Legal Privilege, Banking SWIFT/IBAN, CPA IRC 7216), or generate cryptographic SHA-256 CISO Audit Receipts?
+                    Need to restore masked leads inside backend Node.js/Python microservices, sanitize Zapier / Make / n8n AI webhooks across 30 specialized industry verticals (HIPAA Safe Harbor, Legal Privilege, Banking SWIFT/IBAN, CPA IRC 7216), or generate cryptographic SHA-256 CISO Audit Receipts?
                 </p>
                 <div style="display:flex; flex-wrap:wrap; gap:10px;">
                     <a href="https://privacyscrubber.com/integrations/wordpress/" target="_blank" rel="noopener noreferrer" class="button button-secondary" style="background:#1e293b; color:#f8fafc; border-color:#475569;">WordPress &amp; Webhook Architecture Docs</a>
